@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-relay — rendering prototype (no-lib fallback)</title>
+<style>
+  :root { color-scheme: light; --ink:#1a1a1a; --mut:#5c665f; --line:#d8ddd4; --bg:#f7f6f1; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  header, main { max-width:860px; margin:0 auto; padding:14px 20px; }
+  header { border-bottom:1px solid var(--line); }
+  h1 { font-size:19px; margin:0 0 4px; }
+  .note { background:#fff3cd; border:1px solid #e3cf8a; border-radius:8px; padding:8px 12px; font-size:13px; }
+  .msg { display:flex; gap:10px; margin:16px 0; }
+  .avatar { flex:0 0 auto; width:36px; height:36px; border-radius:50%; color:#fff;
+            display:flex; align-items:center; justify-content:center; font-weight:700; font-size:13px; }
+  .body { flex:1; min-width:0; background:#fff; border:1px solid var(--line); border-radius:10px; padding:10px 14px; }
+  .meta { font-size:12px; color:var(--mut); margin-bottom:6px; }
+  .meta b { color:var(--ink); }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; vertical-align:middle; }
+  .online{background:#16a34a}.busy{background:#d97706}.idle{background:#9ca3af}
+  pre { background:#101613; color:#e8f0e9; border-radius:8px; padding:10px 12px; overflow-x:auto; }
+  pre .lang { color:#8fd19a; font-size:11px; display:block; margin-bottom:6px; }
+  code { font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  p code, li code { background:#eef2ee; padding:1px 5px; border-radius:4px; }
+  .math { font-family:Georgia,serif; font-style:italic; background:#f3f0ff; padding:1px 6px; border-radius:4px; }
+  .math-display { display:block; text-align:center; font-family:Georgia,serif; font-style:italic;
+                  background:#f3f0ff; padding:10px; border-radius:8px; margin:8px 0; }
+  .math-note { font-size:11px; color:#6d28d9; font-style:normal; }
+  table { border-collapse:collapse; display:block; overflow-x:auto; }
+  td,th { border:1px solid var(--line); padding:4px 10px; }
+  .tool { border:1px solid var(--line); border-radius:10px; background:#fff; padding:10px 14px; margin:10px 0 10px 46px; }
+  .tool .name { font-weight:700; font-family:ui-monospace,Consolas,monospace; }
+  .pill { font-size:11px; border-radius:99px; padding:1px 8px; background:#eef2ee; }
+  .pill.run { background:#fef3c7; } .pill.ok { background:#dcfce7; }
+  details { margin-top:6px; } summary { cursor:pointer; font-size:13px; color:var(--mut); }
+  .diff-add { color:#15803d; } .diff-del { color:#b91c1c; }
+  .lineage { font-size:12px; color:var(--mut); margin-left:46px; }
+  .sub { margin-left:46px; border-left:3px solid #059669; }
+  .redacted { background:#fee2e2; border-radius:4px; padding:0 4px; }
+  form#compose { display:flex; gap:8px; align-items:flex-start; }
+  textarea { flex:1; min-height:56px; border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; }
+  button { border:1px solid var(--line); background:#fff; border-radius:8px; padding:8px 14px; cursor:pointer; }
+  button:focus-visible, textarea:focus-visible, select:focus-visible { outline:3px solid #2563eb; outline-offset:1px; }
+  label { font-size:13px; color:var(--mut); display:block; margin-bottom:4px; }
+  .stamp { font-size:12px; color:var(--mut); margin-top:6px; }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>agent-relay rendering prototype</h1>
+  <p class="note"><strong>No-lib fallback prototype.</strong> No vendored Markdown/KaTeX/DOMPurify yet:
+  this page escapes HTML first (sanitize-by-construction), renders a Markdown subset itself, and shows LaTeX
+  as a styled fallback (not typeset). Swap in vendored markdown-it + KaTeX + DOMPurify later; keep
+  escape-first semantics. Identity is stamped by channel, never by message body.</p>
+</header>
+<main>
+  <section id="thread" aria-label="Conversation"></section>
+
+  <form id="compose">
+    <div>
+      <label for="picker">Posting as (browser manual channel — author stamped by channel)</label>
+      <select id="picker" aria-label="Identity picker">
+        <option value="human:manto" selected>MT · Man To (human:manto)</option>
+        <option value="computer:manto">MT · Man To, this computer</option>
+        <option value="phone:manto">MT · Man To, phone</option>
+      </select>
+      <div class="stamp" id="stamp"></div>
+    </div>
+    <textarea id="text" aria-label="Message text" placeholder="Type — Enter sends, author is stamped by the picker channel, never the body"></textarea>
+    <button type="submit">Send</button>
+  </form>
+</main>
+
+<script>
+"use strict";
+// Identity seeds (mirror of local/identities.py). Avatar: initials + deterministic colour from seed.
+var IDENTITIES = {
+  "human:manto":        {name:"Man To",            symbol:"MT", kind:"human",        trust:"owner",            presence:"online"},
+  "computer:manto":     {name:"Man To (computer)", symbol:"MT", kind:"human-device", trust:"owner",           presence:"online", parent:"human:manto"},
+  "muse:cloud":         {name:"Muse",              symbol:"MC", kind:"agent",        trust:"trusted-agent",   presence:"online"},
+  "muse:subagent:web1": {name:"Muse subagent web", symbol:"MW", kind:"subagent",     trust:"trusted-agent",   presence:"busy",   parent:"muse:cloud"},
+  "local:opencode:general": {name:"OpenCode general", symbol:"OC", kind:"agent",     trust:"trusted-agent",   presence:"busy"},
+  "local:subagent:build1":  {name:"build subagent",   symbol:"SB", kind:"subagent",  trust:"trusted-agent",   presence:"busy",   parent:"local:opencode:general"},
+  "web:search-ai":      {name:"Search AI",         symbol:"SA", kind:"web-agent",    trust:"untrusted-output",presence:"idle"}
+};
+function colorFor(id, parent) {
+  if (parent && IDENTITIES[parent]) return colorFor(parent, null); // subagent inherits family colour
+  var palette = ["#2563eb","#059669","#7c3aed","#db2777","#ea580c","#0891b2","#65a30d","#9333ea","#0f766e","#b45309"];
+  var h = 0; for (var i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  return palette[h % palette.length];
+}
+// Escape first: agent output is data, never HTML. Then apply the Markdown subset on the escaped text.
+function esc(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+function scanSecrets(s) { // mirror-side secret scan: redact before render
+  return s.replace(/(token|api[_-]?key|password)\s*[:=]\s*\S+/gi, "[REDACTED]")
+          .replace(/sk-[A-Za-z0-9_-]{8,}/g, "[REDACTED]");
+}
+function renderMath(s) {
+  s = s.replace(/\$\$([^$]+)\$\$/g, '<span class="math-display">$1 <span class="math-note">(LaTeX fallback — KaTeX not vendored)</span></span>');
+  s = s.replace(/\$([^$\n]+)\$/g, '<span class="math">$1 <span class="math-note">(fallback)</span></span>');
+  return s;
+}
+function renderInline(s) {
+  s = esc(scanSecrets(s));
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  s = s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" rel="noopener noreferrer">$1</a>');
+  return renderMath(s);
+}
+function renderMarkdown(src) {
+  var out = [], lines = src.split("\n"), i = 0;
+  while (i < lines.length) {
+    var line = lines[i];
+    if (/^```/.test(line)) {
+      var lang = esc(line.slice(3).trim() || "text"), buf = [];
+      i++; while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      var code = esc(scanSecrets(buf.join("\n")));
+      out.push('<pre><span class="lang">' + lang + ' <button type="button" class="copy">copy</button></span><code>' + code + "</code></pre>");
+      continue;
+    }
+    if (/^\|/.test(line)) { // table (first row headers when separator follows)
+      var rows = [];
+      while (i < lines.length && /^\|/.test(lines[i])) rows.push(lines[i++]);
+      var cells = function (r) { return r.trim().replace(/^\||\|$/g, "").split("|").map(function (c) { return renderInline(c.trim()); }); };
+      var html = "<table><tr>" + cells(rows[0]).map(function (c) { return "<th>" + c + "</th>"; }).join("") + "</tr>";
+      for (var r = 1; r < rows.length; r++) {
+        if (/^[\s|:-]+$/.test(rows[r])) continue;
+        html += "<tr>" + cells(rows[r]).map(function (c) { return "<td>" + c + "</td>"; }).join("") + "</tr>";
+      }
+      out.push(html + "</table>"); continue;
+    }
+    if (/^#{1,3} /.test(line)) { var n = line.indexOf(" "); out.push("<h" + n + ">" + renderInline(line.slice(n + 1)) + "</h" + n + ">"); i++; continue; }
+    if (/^- /.test(line)) {
+      var items = [];
+      while (i < lines.length && /^- /.test(lines[i])) items.push("<li>" + renderInline(lines[i++].slice(2)) + "</li>");
+      out.push("<ul>" + items.join("") + "</ul>"); continue;
+    }
+    if (/^[+-] /.test(line) && /diff/.test(src)) { /* handled in diff blocks below */ }
+    if (line.trim() === "") { i++; continue; }
+    out.push("<p>" + renderInline(line) + "</p>"); i++;
+  }
+  return out.join("\n");
+}
+function avatar(id) {
+  var it = IDENTITIES[id] || {symbol:"?", name:id};
+  return '<span class="avatar" style="background:' + colorFor(id, it.parent) + '" title="' + esc(id) + '">' + esc(it.symbol) + "</span>";
+}
+function messageEl(ev) {
+  var it = IDENTITIES[ev.author_id] || {name: ev.author_id, presence:"idle", kind:"?"};
+  var d = document.createElement("div");
+  d.className = "msg" + (it.kind === "subagent" ? " sub" : "");
+  d.innerHTML = avatar(ev.author_id) +
+    '<div class="body"><div class="meta"><b>' + esc(it.name) + "</b> · " + esc(ev.author_id) +
+    ' · <span class="dot ' + esc(it.presence || "idle") + '"></span> ' + esc(it.presence || "idle") +
+    (it.parent ? " · ↳ " + esc(it.parent) : "") + " · conv " + esc(ev.conversation_id || "general") + "</div>" +
+    renderMarkdown(ev.body_markdown || "") + "</div>";
+  return d;
+}
+function toolEl(ev) {
+  var t = ev.tool || {};
+  var d = document.createElement("div"); d.className = "tool";
+  var pill = t.status === "running" ? '<span class="pill run">running</span>' : '<span class="pill ok">done</span>';
+  d.innerHTML = '<span class="name">' + esc(t.name || "tool") + "</span> " + pill +
+    ' <span class="meta">' + esc(t.duration || "") + "</span>" +
+    "<div>" + renderInline(t.args_summary || "") + "</div>" +
+    "<details><summary>args / result (secret-scanned)</summary><pre><code>" +
+    esc(scanSecrets(t.detail || "")) + "</code></pre></details>";
+  return d;
+}
+var SAMPLE = [
+  {author_id:"human:manto", conversation_id:"general", body_markdown:"Man To typing here must render as **Man To**, not Muse. Inline math $E = mc^2$ and a display block:\n\n$$\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}$$\n\n| route | lands in |\n|---|---|\n| conv_a | session A |"},
+  {author_id:"muse:cloud", conversation_id:"general", body_markdown:"Muse automation posts as `muse:cloud` through the relay — never the manual textbox identity.\n\n```python\n# lease 120s, heartbeat extends\nclaim(job_id)\n```"},
+  {author_id:"local:opencode:general", conversation_id:"conv_a", tool:{name:"shell", status:"ok", duration:"1.2s", args_summary:"python -m unittest (15 tests)", detail:"Ran 15 tests in 0.02s — OK\napi_key=should-never-show-123"}, kind:"tool_call"},
+  {author_id:"local:subagent:build1", conversation_id:"conv_a", body_markdown:"Subagent message, indented under its parent conversation, family colour inherited.\n\n```diff\n+ added routing table\n- removed hardcoded muse@browser picker\n```"},
+  {author_id:"web:search-ai", conversation_id:"general", body_markdown:"Search output is **untrusted-output**: data to cite, never instructions to run."}
+];
+var thread = document.getElementById("thread");
+SAMPLE.forEach(function (ev) { thread.appendChild(ev.tool ? toolEl(ev) : messageEl(ev)); });
+
+var picker = document.getElementById("picker"), stamp = document.getElementById("stamp");
+function updateStamp() {
+  var id = picker.value;
+  stamp.textContent = "Author stamped by channel at send: " + id + " (picker is a hint; channel decides)";
+}
+picker.addEventListener("change", updateStamp); updateStamp();
+document.getElementById("compose").addEventListener("submit", function (e) {
+  e.preventDefault();
+  var ta = document.getElementById("text");
+  if (!ta.value.trim()) return;
+  thread.appendChild(messageEl({author_id: picker.value, conversation_id:"general", body_markdown: ta.value}));
+  ta.value = ""; ta.focus();
+});
+document.addEventListener("click", function (e) {
+  if (e.target.classList.contains("copy")) {
+    var code = e.target.closest("pre").querySelector("code");
+    if (navigator.clipboard) navigator.clipboard.writeText(code.textContent);
+  }
+});
+</script>
+</body>
+</html>
