@@ -1,0 +1,194 @@
+import json, os, sys, tempfile, time, unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import daemon as dm
+
+
+class FakeRelay:
+    def __init__(self):
+        self.calls = []
+
+    def ack_admitted(self, j, a): self.calls.append(("admitted", j, a))
+    def post_result(self, j, env): self.calls.append(("result", j, env))
+    def release(self, j, e): self.calls.append(("release", j, str(e)))
+    def heartbeat(self, payload=None): self.calls.append(("heartbeat", payload))
+    def claim_next(self, w=25): return None
+
+
+class FakeOpenCode:
+    def __init__(self, fail_admit=False):
+        self.sessions = {}
+        self.admits = []
+        self.fail_admit = fail_admit
+        self.n = 0
+
+    def create_session(self, title, folder):
+        self.n += 1
+        sid = f"ses_fake{self.n}"
+        self.sessions[sid] = {"folder": folder, "title": title, "msgs": []}
+        return sid
+
+    def admit_synthetic(self, sid, text, adm_id):
+        if self.fail_admit:
+            raise dm.JobError("admission boom")
+        self.admits.append((sid, text, adm_id))
+        now_ms = int(time.time() * 1000)
+        # Simulate the session agent finishing with a plain final text.
+        self.sessions[sid]["msgs"].append({
+            "type": "assistant", "id": "msg_asst1",
+            "time": {"created": now_ms + 10, "completed": now_ms + 20},
+            "content": [{"type": "text", "text": "did the thing"}]})
+        return {"id": adm_id, "time": {"created": now_ms}}
+
+    def list_messages(self, sid):
+        return self.sessions.get(sid, {}).get("msgs", [])
+
+
+def make_daemon(tmp, oc=None, current=None):
+    cfg = {"root": tmp, "state_dir": os.path.join(tmp, ".state")}
+    if current:
+        cfg["current_session_id"] = current
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    return dm.Daemon(cfg, FakeRelay(), oc or FakeOpenCode())
+
+
+class FolderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_relative_subfolder(self):
+        os.makedirs(os.path.join(self.tmp, "sub"))
+        self.assertEqual(dm.resolve_folder(self.tmp, "sub"),
+                         str(dm.Path(self.tmp).resolve() / "sub"))
+
+    def test_absolute_rejected(self):
+        for bad in [r"C:\Windows", "/etc", r"\\server\share"]:
+            with self.assertRaises(dm.JobError):
+                dm.resolve_folder(self.tmp, bad)
+
+    def test_traversal_rejected(self):
+        with self.assertRaises(dm.JobError):
+            dm.resolve_folder(self.tmp, "../outside")
+        with self.assertRaises(dm.JobError):
+            dm.resolve_folder(self.tmp, "a/../../b")
+
+    def test_create_folder_only_when_asked(self):
+        with self.assertRaises(dm.JobError):
+            dm.resolve_folder(self.tmp, "newdir")
+        p = dm.resolve_folder(self.tmp, "newdir", create=True)
+        self.assertTrue(os.path.isdir(p))
+
+
+class DaemonTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.tmp, "proj"))
+
+    def test_new_mode_creates_session_and_admits_queue(self):
+        d = make_daemon(self.tmp)
+        env = d.process_one({"job_id": "j1", "conversation_id": "c1",
+                             "session_mode": "new", "folder": "proj",
+                             "instruction": "do x", "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        sid, text, adm = d.oc.admits[0]
+        self.assertEqual(d.oc.sessions[sid]["folder"],
+                         str(dm.Path(self.tmp).resolve() / "proj"))
+        self.assertEqual(adm, dm.deterministic_admission_id("j1", "c1", sid))
+        kinds = [c[0] for c in d.relay.calls if c[0] != "heartbeat"]
+        self.assertEqual(kinds, ["admitted", "result"])  # ack-last; claim happened in claim_next
+        self.assertEqual(env["author_id"], "local:opencode:c1")
+        self.assertEqual(env["session_id"], sid)
+
+    def test_deterministic_id_stable(self):
+        a = dm.deterministic_admission_id("j", "c", "ses_x")
+        self.assertEqual(a, dm.deterministic_admission_id("j", "c", "ses_x"))
+        self.assertTrue(a.startswith("msg_"))
+
+    def test_reuse_folder_mismatch_releases(self):
+        d = make_daemon(self.tmp)
+        d.process_one({"job_id": "j1", "conversation_id": "c1", "session_mode": "new",
+                       "folder": "proj", "timeout_s": 5})
+        d.relay.calls.clear()
+        os.makedirs(os.path.join(self.tmp, "other"))
+        r = d.process_one({"job_id": "j2", "conversation_id": "c1", "session_mode": "reuse",
+                           "folder": "other", "timeout_s": 5})
+        self.assertEqual(r["status"], "released")
+        self.assertIn("release", [c[0] for c in d.relay.calls])
+
+    def test_current_mode_uses_registered_session(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("cur", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "j3", "session_mode": "current",
+                             "folder": "proj", "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        self.assertEqual(d.oc.admits[0][0], sid)
+
+    def test_admission_failure_releases(self):
+        d = make_daemon(self.tmp, oc=FakeOpenCode(fail_admit=True))
+        r = d.process_one({"job_id": "j4", "conversation_id": "c4",
+                           "session_mode": "new", "folder": "proj"})
+        self.assertEqual(r["status"], "released")
+        self.assertIn("admission boom", r["exact_error"])
+
+    def test_reuse_unknown_identifier_releases_exact_error(self):
+        d = make_daemon(self.tmp)
+        r = d.process_one({"job_id": "j9", "conversation_id": "nope",
+                           "session_mode": "reuse", "folder": "proj"})
+        self.assertEqual(r["status"], "released")
+        self.assertIn("unknown conversation_id: nope", r["exact_error"])
+
+    def test_new_without_identifier_mints_and_registers(self):
+        d = make_daemon(self.tmp)
+        env = d.process_one({"job_id": "j10", "session_mode": "new",
+                             "folder": "proj", "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        cid = env["conversation_id"]
+        self.assertTrue(cid)
+        entry = d.conversations.get(cid)
+        self.assertEqual(entry["folder_rel"], "proj")
+        self.assertEqual(entry["title"], f"relay:{cid}")
+
+    def test_heartbeat_payload_registers_general(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        oc.session_active = lambda: {sid: {"type": "running"}}
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.conversations.put("c1", "ses_x", "proj")
+        p = d.heartbeat_payload()
+        self.assertEqual(p["general_session_id"], sid)
+        self.assertTrue(p["busy"])
+        self.assertTrue(p["opencode_running"])
+        self.assertEqual([k["conversation_id"] for k in p["known_conversations"]], ["c1"])
+        self.assertEqual(p["known_conversations"][0]["folder"], "proj")
+
+    def test_routing_notice_to_general_only(self):
+        oc = FakeOpenCode()
+        general = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=general)
+        env = d.process_one({"job_id": "j11", "conversation_id": "c11",
+                             "session_mode": "new", "folder": "proj", "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        notices = [a for a in oc.admits if a[0] == general]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("[routing]", notices[0][1])
+        self.assertIn("conversation_id=c11", notices[0][1])
+
+    def test_pairing_body_matches_protocol(self):
+        reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
+        self.assertEqual(reg, {"code": "123456",
+                               "token": "sekret-token-32chars-minimum-xx",
+                               "machine": "mypc"})
+
+    def test_unsupported_type_and_write_gate_release(self):
+        d = make_daemon(self.tmp)
+        r = d.process_one({"job_id": "jx", "type": "shell_anything", "folder": "proj"})
+        self.assertEqual(r["status"], "released")
+        r = d.process_one({"job_id": "jy", "type": "code_change", "allow_write": False,
+                           "folder": "proj"})
+        self.assertEqual(r["status"], "released")
+        self.assertIn("allow_write=false", r["exact_error"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

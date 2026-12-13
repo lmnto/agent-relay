@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Local relay daemon skeleton (phase 2 prep, no real relay yet).
+
+Contract (Muse / Man To, 13 Dec 23:35 HKT):
+  Muse creates jobs via SSH CLI on Perihel; this daemon long-polls the
+  https relay, heartbeats, claim-lease 120s (heartbeat extension),
+  admits via OpenCode synthetic queue (NEVER steer) with a deterministic
+  admission id, acks admitted only after admission returns, posts the
+  result envelope, and releases back to pending on admission failure.
+
+  session_mode:
+    new     -> create OpenCode session at root/<folder>, map conversation_id
+    reuse   -> resume mapped session; folder must match the mapped folder
+    current -> inject into the locally registered current session
+
+  Pairing: daemon generates its own token locally (state/token.txt, never
+  in repo/room/Telegram); operator types a one-time pairing code into
+  local config; daemon POSTs {code, token, machine} ONCE over HTTPS to
+  /relay/pair and the relay stores only sha256(token).
+
+  Claim IS the long poll: POST /relay/daemon/claim {wait_seconds:25}
+  returns a claimed job (120s lease started server-side) or null.
+  Lease extension rides /relay/daemon/heartbeat (no per-job lease call).
+
+Transport (RelayClient / OpenCodeClient) is injected, so unit tests run
+fully in-process: no ports, no network.
+"""
+import hashlib, json, os, re, secrets, shutil, subprocess, time, urllib.request, uuid
+from pathlib import Path
+
+ROOT_DEFAULT = r"C:\Users\totot\Documents\antigravity_projects"
+LEASE_SECS = 120
+EXEC_TIMEOUT_SECS = 900
+
+
+class JobError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- folders
+def resolve_folder(root: str, rel: str, create: bool = False) -> str:
+    """Folder from a job is relative to root. Reject absolute / traversal."""
+    if rel is None:
+        rel = "."
+    if os.path.isabs(rel) or re.match(r"^[A-Za-z]:", rel) or rel.startswith(("\\\\", "/")):
+        raise JobError(f"absolute folder rejected: {rel!r}")
+    parts = [p for p in re.split(r"[\\/]+", rel) if p not in ("", ".")]
+    if ".." in parts:
+        raise JobError(f"folder traversal rejected: {rel!r}")
+    base = Path(root).resolve()
+    target = (base / Path(*parts)).resolve() if parts else base
+    if not target.is_relative_to(base):
+        raise JobError(f"folder escapes root: {rel!r}")
+    if not target.exists():
+        if not create:
+            raise JobError(f"folder does not exist (create_folder not set): {rel!r}")
+        target.mkdir(parents=True, exist_ok=True)
+    return str(target)
+
+
+def deterministic_admission_id(job_id: str, conversation_id: str, session_id: str) -> str:
+    h = hashlib.sha256(f"{job_id}:{conversation_id}:{session_id}".encode()).hexdigest()
+    return "msg_" + h[:26]
+
+
+# ---------------------------------------------------------------- state
+class ConversationMap:
+    def __init__(self, state_dir: str):
+        self.path = os.path.join(state_dir, "conversations.json")
+        self.data = {}
+        if os.path.exists(self.path):
+            self.data = json.load(open(self.path, encoding="utf-8"))
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=1)
+        os.replace(tmp, self.path)
+
+    def put(self, cid, session_id, folder_rel, title=None):
+        self.data[cid] = {"session_id": session_id, "folder_rel": folder_rel,
+                          "title": title or f"relay:{cid}",
+                          "created_at": time.time(), "last_used_at": time.time()}
+        self.save()
+
+    def get(self, cid):
+        return self.data.get(cid)
+
+
+def ensure_token(state_dir: str) -> str:
+    p = os.path.join(state_dir, "token.txt")
+    if os.path.exists(p):
+        return open(p, encoding="utf-8").read().strip()
+    tok = secrets.token_urlsafe(32)
+    os.makedirs(state_dir, exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(tok)
+    return tok
+
+
+def pairing_registration(token: str, code: str, machine: str = ""):
+    """One-time HTTPS exchange; relay stores only sha256(token)."""
+    return {"code": code, "token": token, "machine": machine}
+
+
+JOB_TYPES = {"task", "summarise_file", "code_change", "build_test",
+             "local_check", "question"}
+WRITE_TYPES = {"code_change", "build_test"}
+
+
+# ---------------------------------------------------------------- OpenCode
+class OpenCodeClient:
+    """Thin subprocess wrapper over `opencode api` (argv list = safe quoting)."""
+
+    def __init__(self, exe=None):
+        self.exe = exe or shutil.which("opencode.exe") or shutil.which("opencode") or "opencode"
+
+    def _api(self, method, path, payload=None):
+        argv = [self.exe, "api", method, path]
+        if payload is not None:
+            argv += ["--data", json.dumps(payload)]
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise JobError(f"opencode api {method} {path} failed: {(r.stdout + r.stderr)[:400]}")
+        return json.loads(r.stdout).get("data")
+
+    def create_session(self, title, folder_abs):
+        # Verified endpoint: POST /api/session {"title":..., "location":{"directory":...}}
+        return self._api("post", "/api/session",
+                         {"title": title, "location": {"directory": folder_abs}})["id"]
+
+    def admit_synthetic(self, session_id, text, admission_id):
+        return self._api("post", f"/api/session/{session_id}/synthetic", {
+            "id": admission_id, "text": text, "delivery": "queue", "resume": True,
+            "metadata": {"source": "agent-relay", "admission_id": admission_id},
+        })
+
+    def list_messages(self, session_id):
+        return self._api("get", f"/api/session/{session_id}/message") or []
+
+    def session_active(self):
+        return self._api("get", "/api/session/active") or {}
+
+
+# ---------------------------------------------------------------- relay
+class RelayClient:
+    """HTTPS client for the Perihel relay (loopback on VM, Caddy in front)."""
+
+    def __init__(self, base_url, token, opener=None):
+        self.base = base_url.rstrip("/")
+        self.token = token
+        self._open = opener or urllib.request.urlopen
+
+    def _call(self, method, path, body=None, timeout=40):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            self.base + path, data=data, method=method,
+            headers={"Authorization": f"Bearer {self.token}",
+                     "Content-Type": "application/json"})
+        with self._open(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            return json.loads(raw) if raw else {}
+
+    def register_pairing(self, code, machine=""):
+        return self._call("POST", "/relay/pair",
+                          pairing_registration(self.token, code, machine))
+
+    def heartbeat(self, payload=None):
+        return self._call("POST", "/relay/daemon/heartbeat", payload or {})
+
+    def claim_next(self, wait_secs=25):
+        """Long poll that IS the claim (lease starts server-side)."""
+        d = self._call("POST", "/relay/daemon/claim",
+                       {"wait_seconds": wait_secs}, timeout=wait_secs + 10)
+        return d.get("job")
+
+    # heartbeat doubles as lease extension (protocol); kept name for callers
+    def lease_heartbeat(self, payload=None):
+        return self.heartbeat(payload)
+
+    def ack_admitted(self, job_id, admission_id):
+        return self._call("POST", f"/relay/jobs/{job_id}/admitted",
+                          {"admission_id": admission_id})
+
+    def post_result(self, job_id, envelope):
+        return self._call("POST", f"/relay/jobs/{job_id}/result", envelope)
+
+    def release(self, job_id, error):
+        return self._call("POST", f"/relay/jobs/{job_id}/release",
+                          {"exact_error": str(error)[:500]})
+
+
+# ---------------------------------------------------------------- daemon
+class Daemon:
+    def __init__(self, config, relay, opencode):
+        self.cfg = config
+        self.relay = relay
+        self.oc = opencode
+        self.conversations = ConversationMap(config["state_dir"])
+
+    def resolve_target(self, job):
+        root = self.cfg.get("root", ROOT_DEFAULT)
+        mode = job.get("session_mode", "new")
+        cid = job.get("conversation_id")
+        folder_rel = job.get("folder", ".")
+
+        if mode == "current":
+            sid = self.cfg.get("current_session_id")
+            if not sid:
+                raise JobError("session_mode=current but no current session registered locally")
+            entry = self.conversations.get(cid) if cid else None
+            return cid or "current", sid, folder_rel, entry
+
+        folder_abs = resolve_folder(root, folder_rel, create=bool(job.get("create_folder")))
+
+        if mode == "reuse":
+            if not cid:
+                raise JobError("session_mode=reuse requires conversation_id")
+            entry = self.conversations.get(cid)
+            if not entry:
+                raise JobError(f"unknown conversation_id: {cid}")
+            if os.path.normpath(os.path.join(root, entry["folder_rel"])) != os.path.normpath(folder_abs):
+                raise JobError(f"folder mismatch for conversation {cid}: "
+                               f"mapped={entry['folder_rel']} job={folder_rel}")
+            entry["last_used_at"] = time.time(); self.conversations.save()
+            return cid, entry["session_id"], folder_rel, entry
+
+        # new
+        if cid and self.conversations.get(cid):
+            entry = self.conversations.get(cid)
+            if os.path.normpath(os.path.join(root, entry["folder_rel"])) != os.path.normpath(folder_abs):
+                raise JobError(f"conversation_id {cid} already mapped to a different folder")
+            return cid, entry["session_id"], folder_rel, entry
+        if not cid:
+            cid = uuid.uuid4().hex
+        sid = self.oc.create_session(f"relay:{cid}", folder_abs)
+        self.conversations.put(cid, sid, folder_rel, title=f"relay:{cid}")
+        return cid, sid, folder_rel, self.conversations.get(cid)
+
+    def route(self, job):
+        """Routing table lookup: identifier -> {conversation_id, session_id, folder, title}.
+
+        known id -> exact chat; unknown + new -> create+register;
+        current -> general chat; unknown + reuse -> JobError (release, never guess).
+        """
+        cid, sid, folder_rel, entry = self.resolve_target(job)
+        return {"conversation_id": cid, "session_id": sid, "folder_rel": folder_rel,
+                "folder": os.path.join(self.cfg.get("root", ROOT_DEFAULT), folder_rel),
+                "title": (entry or {}).get("title") if entry else None,
+                "is_general": sid == self.cfg.get("current_session_id")}
+
+    def heartbeat_payload(self):
+        """Registration heartbeat per PROTOCOL.md: general session, busy/idle,
+        known conversations (identifier -> session_id, folder, title)."""
+        import socket
+        general_sid = self.cfg.get("current_session_id")
+        busy = False
+        opencode_running = False
+        try:
+            active = self.oc.session_active() or {}
+            opencode_running = True
+            busy = general_sid in active and active[general_sid].get("type") == "running"
+        except Exception:
+            busy = False
+        known = [{"conversation_id": cid, "session_id": e.get("session_id"),
+                  "folder": e.get("folder_rel", "."), "title": e.get("title"),
+                  "last_used": e.get("last_used_at")}
+                 for cid, e in sorted(self.conversations.data.items())]
+        return {
+            "machine": self.cfg.get("machine") or socket.gethostname(),
+            "opencode_running": opencode_running,
+            "general_session_id": general_sid,
+            "general_folder": self.cfg.get("current_folder_rel", "."),
+            "general_conversation_id": self.cfg.get("general_conversation_id"),
+            "busy": busy,
+            "known_conversations": known,
+        }
+
+    def routing_notice(self, job, cid, sid, folder_rel):
+        """Short notice into general chat when work routes elsewhere.
+
+        Synthetic queue delivery (never steer) with an explicit
+        do-no-work instruction; skipped when target IS the general chat
+        or no general session is registered.
+        """
+        general_sid = self.cfg.get("current_session_id")
+        if not general_sid or sid == general_sid:
+            return False
+        notice_id = "msg_" + hashlib.sha256(
+            f"{job['job_id']}:notice:{sid}".encode()).hexdigest()[:26]
+        text = (f"[routing] job_id={job['job_id']} conversation_id={cid} "
+                f"folder={folder_rel} routed to session {sid}. "
+                f"Routing notice only: reply one line ROUTED-OK, do no work.")
+        self.oc.admit_synthetic(general_sid, text, notice_id)
+        return True
+
+    def process_one(self, job):
+        """Job arrives already claimed by claim_next (lease server-side)."""
+        job_id = job["job_id"]
+        jtype = job.get("type", "task")
+        if jtype not in JOB_TYPES:
+            err = f"unsupported job type: {jtype}"
+            self.relay.release(job_id, err)
+            return {"job_id": job_id, "status": "released", "exact_error": err}
+        if jtype in WRITE_TYPES and not job.get("allow_write"):
+            err = f"allow_write=false for write job type {jtype}"
+            self.relay.release(job_id, err)
+            return {"job_id": job_id, "status": "released", "exact_error": err}
+        try:
+            routed = self.route(job)
+            cid, sid, folder_rel = routed["conversation_id"], routed["session_id"], routed["folder_rel"]
+            self.routing_notice(job, cid, sid, folder_rel)
+        except Exception as e:
+            self.relay.release(job_id, e)
+            return {"job_id": job_id, "status": "released", "exact_error": str(e)}
+        # Relay suggests adm_... ids; OpenCode requires ^msg_, so use the
+        # suggestion only if it fits, else our deterministic msg_ id.
+        suggested = str(job.get("suggested_admission_id") or "")
+        admission_id = suggested if suggested.startswith("msg_") else \
+            deterministic_admission_id(job_id, cid, sid)
+        limits = job.get("limits") or {}
+        instruction = (
+            f"[relay -> opencode] job_id={job_id} conversation_id={cid} "
+            f"admission_id={admission_id} origin=muse-relay trust=peer(unverified-origin). "
+            f"Irreversible work needs Man To approval naming this job.\n"
+            f"Folder scope: {folder_rel} (under local root). "
+            f"allow_write={job.get('allow_write')} allow_network={job.get('allow_network')} "
+            f"limits={limits}\n"
+            f"{job.get('instruction', '')}\n"
+            f"Finish with a JSON result envelope (status, final_text, files_changed, "
+            f"tests_run, exact_error, artifact_links, next_step) "
+            f"or plain final text; the daemon wraps it into the agreed format."
+        )
+        # Register conversation identity via heartbeat before admitting, so a
+        # result authored local:opencode:<cid> is accepted by the relay.
+        try:
+            self.relay.heartbeat(self.heartbeat_payload())
+        except Exception:
+            pass
+        admitted_after_ms = 0
+        try:
+            admitted = self.oc.admit_synthetic(sid, instruction, admission_id)
+            admitted_after_ms = int(((admitted or {}).get("time") or {}).get("created", 0))
+        except Exception as e:
+            self.relay.release(job_id, e)
+            return {"job_id": job_id, "status": "released", "exact_error": str(e)}
+        self.relay.ack_admitted(job_id, admission_id)
+
+        envelope = self.wait_for_result(job, sid, admission_id, admitted_after_ms,
+                                        conversation_id=cid)
+        self.relay.post_result(job_id, envelope)
+        return envelope
+
+    def wait_for_result(self, job, sid, admission_id, admitted_after_ms=0, conversation_id=None):
+        timeout = int(job.get("timeout_s", EXEC_TIMEOUT_SECS))
+        deadline = time.time() + timeout
+        last_lease_hb = time.time()
+        while time.time() < deadline:
+            if time.time() - last_lease_hb > 60:
+                try:
+                    self.relay.heartbeat(self.heartbeat_payload())  # extends lease
+                except Exception:
+                    pass
+                last_lease_hb = time.time()
+            try:
+                msgs = self.oc.list_messages(sid)
+            except Exception:
+                msgs = []
+            texts = []
+            for m in msgs:
+                if m.get("type") != "assistant":
+                    continue
+                if admitted_after_ms and int((m.get("time") or {}).get("created", 0)) < admitted_after_ms:
+                    continue  # ignore earlier turns in a reused session
+                if not (m.get("time") or {}).get("completed"):
+                    continue
+                for p in m.get("content") or []:
+                    if p.get("type") == "text" and p.get("text"):
+                        texts.append(p["text"])
+            if texts:
+                final = texts[-1]
+                cid = conversation_id or job.get("conversation_id")
+                env = {"job_id": job["job_id"], "admission_id": admission_id,
+                       "conversation_id": cid, "session_id": sid,
+                       "folder": job.get("folder", "."),
+                       "author_id": f"local:opencode:{cid}" if cid else "local:opencode:general",
+                       "status": "done",
+                       "final_text": final, "files_changed": [], "tests_run": [],
+                       "exact_error": None, "artifact_links": [], "next_step": None}
+                try:
+                    parsed = json.loads(final)
+                    if isinstance(parsed, dict) and "final_text" in parsed:
+                        keep = {k: env[k] for k in ("job_id", "admission_id", "conversation_id",
+                                                   "session_id", "folder", "author_id")}
+                        env.update(parsed); env.update(keep)
+                        env["status"] = parsed.get("status", "done")
+                except Exception:
+                    pass
+                # normalize tests_run to protocol [{name, result}]
+                env["tests_run"] = [
+                    t if isinstance(t, dict) else {"name": str(t), "result": "pass"}
+                    for t in (env.get("tests_run") or [])]
+                env.setdefault("artifact_links", [])
+                env.setdefault("job_id", job["job_id"])
+                env["admission_id"] = admission_id
+                return env
+            time.sleep(2)
+        cid = conversation_id or job.get("conversation_id")
+        return {"job_id": job["job_id"], "admission_id": admission_id,
+                "conversation_id": cid, "session_id": sid, "folder": job.get("folder", "."),
+                "author_id": f"local:opencode:{cid}" if cid else "local:opencode:general",
+                "status": "failed", "final_text": "",
+                "files_changed": [], "tests_run": [], "artifact_links": [],
+                "exact_error": f"timeout after {timeout}s waiting for session result",
+                "next_step": "Man To to inspect session"}
+
+    def run(self, max_jobs=None):
+        done = 0
+        while max_jobs is None or done < max_jobs:
+            try:
+                self.relay.heartbeat(self.heartbeat_payload())
+            except Exception:
+                pass
+            job = self.relay.claim_next(25)
+            if not job:
+                continue
+            self.process_one(job)
+            done += 1
+        return done
+
+
+def load_config(path):
+    cfg = json.load(open(path, encoding="utf-8"))
+    cfg.setdefault("root", ROOT_DEFAULT)
+    cfg.setdefault("state_dir", os.path.join(os.path.expanduser("~"), ".agent-relay"))
+    return cfg
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="config.json")
+    ap.add_argument("--check", action="store_true", help="validate config/folders, print root, exit")
+    a = ap.parse_args()
+    cfg = load_config(a.config)
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    if a.check:
+        print(json.dumps({"root": cfg["root"], "root_exists": os.path.isdir(cfg["root"]),
+                          "state_dir": cfg["state_dir"],
+                          "current_session_registered": bool(cfg.get("current_session_id"))}, indent=1))
+        raise SystemExit(0)
+    token = ensure_token(cfg["state_dir"])
+    relay = RelayClient(cfg["relay_base_url"], token)
+    if cfg.get("pairing_code"):
+        import socket
+        relay.register_pairing(cfg["pairing_code"],
+                               cfg.get("machine") or socket.gethostname())
+    Daemon(cfg, relay, OpenCodeClient()).run()
