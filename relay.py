@@ -209,7 +209,8 @@ class Relay:
         job["allow_network"] = bool(job["allow_network"])
         job["approval_required"] = bool(job["approval_required"])
         job["limits"] = json.loads(job.pop("limits_json"))
-        job["result"] = json.loads(job.pop("result_json")) if job["result_json"] else None
+        raw_result = job.pop("result_json")
+        job["result"] = json.loads(raw_result) if raw_result else None
         job["local_root"] = LOCAL_ROOT
         job["suggested_admission_id"] = deterministic_admission_id(job["job_id"])
         for k in ("created_at", "expires_at", "updated_at", "lease_expires_at"):
