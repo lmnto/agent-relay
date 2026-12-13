@@ -1,0 +1,21 @@
+[Unit]
+Description=Agent relay, durable job queue Muse to local OpenCode agent
+After=network.target
+
+[Service]
+Type=simple
+User=muse
+WorkingDirectory=/opt/agent-relay
+Environment=RELAY_DB=/opt/agent-relay/relay.db
+Environment=RELAY_HOST=127.0.0.1
+Environment=RELAY_PORT=47120
+ExecStart=/usr/bin/python3 /opt/agent-relay/relay.py serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/agent-relay
+
+[Install]
+WantedBy=multi-user.target
