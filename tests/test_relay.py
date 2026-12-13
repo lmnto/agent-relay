@@ -175,6 +175,80 @@ class RelayTest(unittest.TestCase):
                            {"wait_seconds": 2}, token=TOKEN)
         self.assertEqual(out["job"]["job_id"], job["job_id"])
 
+    def test_identity_seeds(self):
+        ids = {i["agent_id"]: i for i in self.relay.list_identities()}
+        for aid in ("human:manto", "muse:cloud",
+                    "local:opencode:general", "vm:perihel"):
+            self.assertIn(aid, ids)
+        self.assertEqual(ids["human:manto"]["symbol"], "MT")
+        self.assertEqual(ids["human:manto"]["trust"], "owner")
+        self.assertEqual(ids["vm:perihel"]["presence"], "online")
+        self.assertEqual(ids["muse:cloud"]["avatar"]["seed"], "muse:cloud")
+        self.assertIn("relay", ids["vm:perihel"]["capabilities"])
+
+    def test_heartbeat_upserts_local_identities_and_presence(self):
+        code, _ = self.relay.make_pairing_code(30)
+        self.call("POST", "/relay/pair",
+                  {"code": code, "token": TOKEN, "machine": "test-pc"})
+        status, out = self.call("POST", "/relay/daemon/heartbeat", {
+            "machine": "test-pc", "opencode_running": True, "busy": True,
+            "general_session_id": "ses_general", "general_folder": ".",
+            "known_conversations": [{
+                "conversation_id": "conv_known", "session_id": "ses_known",
+                "folder": "doing-projects/agent-bus", "title": "Agent bus"}],
+            "identities": [
+                {"agent_id": "local:subagent:abc", "display_name": "Helper",
+                 "kind": "subagent", "symbol": "H", "color": "#059669",
+                 "parent_id": "local:opencode:conv_known",
+                 "harness": "opencode", "device": "test-pc",
+                 "trust": "owner", "capabilities": ["code"],
+                 "presence": "busy"},
+                {"agent_id": "human:manto", "display_name": "Fake",
+                 "kind": "human", "trust": "owner", "presence": "online"},
+            ],
+        }, token=TOKEN)
+        self.assertEqual(status, 200, out)
+        self.assertIn("local:subagent:abc", out["identities_upserted"])
+        self.assertTrue(any("human:manto" in r
+                            for r in out["identities_rejected"]))
+        ids = {i["agent_id"]: i for i in self.relay.list_identities()}
+        self.assertEqual(ids["local:opencode:general"]["presence"], "busy")
+        self.assertIsNotNone(ids["local:opencode:general"]["last_seen"])
+        self.assertEqual(ids["local:opencode:conv_known"]["kind"],
+                         "conversation")
+        self.assertEqual(ids["local:opencode:conv_known"]["parent_id"],
+                         "local:opencode:general")
+        # daemon-registered local capped below owner, human seed untouched
+        self.assertEqual(ids["local:subagent:abc"]["trust"], "trusted-agent")
+        self.assertEqual(ids["human:manto"]["display_name"], "Man To")
+        # identities endpoint requires daemon auth
+        status, _ = self.call("GET", "/relay/identities")
+        self.assertEqual(status, 401)
+        status, out = self.call("GET", "/relay/identities", token=TOKEN)
+        self.assertEqual(status, 200)
+        self.assertTrue(any(i["agent_id"] == "muse:cloud"
+                            for i in out["identities"]))
+
+    def test_unknown_author_rejected(self):
+        with self.assertRaises(ValueError):
+            self.relay.create_job({"title": "t", "instruction": "x",
+                                   "folder": ".",
+                                   "author_id": "muse:impostor"})
+        job = self.relay.create_job({"title": "t", "instruction": "x",
+                                     "folder": ".", "session_mode": "current"})
+        self.assertEqual(job["author_id"], "muse:cloud")
+        self.assertEqual(job["author"]["display_name"], "Muse")
+        with self.assertRaises(ValueError):
+            self.relay.result(job["job_id"], {
+                "status": "done", "final_text": "x",
+                "author_id": "local:opencode:ghost"})
+        out = self.relay.result(job["job_id"], {
+            "status": "done", "final_text": "x", "session_id": "ses_1"})
+        self.assertEqual(out["result"]["author_id"],
+                         "local:opencode:general")
+        self.assertEqual(out["result"]["conversation_id"],
+                         job["conversation_id"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
