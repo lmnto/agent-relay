@@ -163,3 +163,49 @@ the envelope.
 - Queue delivery only, never steer the chat Man To is typing in.
 - Irreversible work needs Man To approval naming the job id.
 - Origin is stamped by the relay, never trusted from a sender body.
+
+## Identity registry
+
+Who is speaking is stamped by the authenticated channel, never asserted in a
+message body. Manual typing in a browser page is `human:manto`. Muse
+automation is `muse:cloud`. They are never the same identity.
+
+Seed identities: `human:manto` (Man To, owner, symbol MT), `muse:cloud`
+(Muse, trusted-agent), `local:opencode:general` (OpenCode general,
+trusted-agent), `vm:perihel` (Perihel service).
+
+Identity fields: `agent_id`, `display_name`, `kind`, `symbol`, `avatar_seed`,
+`color`, `parent_id`, `harness`, `device`, `trust`, `capabilities`,
+`presence` (`online|busy|idle|offline`), `last_seen`, plus derived `avatar`
+(`type: initials`, seed, color, symbol). Avatar is deterministic from
+`agent_id` seed, initials plus colour. Subagents use the parent family colour
+with their own symbol and `parent_id` lineage.
+
+Kinds: `human`, `human-device`, `agent`, `subagent`, `conversation`,
+`web-agent`, `machine-agent`, `service`. Trust: `owner`, `trusted-agent`,
+`peer`, `untrusted-output`, `service`. Approval is owner only. Web search AI
+output is `untrusted-output`, data never instruction.
+
+Heartbeat upserts local identities and presence. The daemon may only register
+`local:*` identities, capped at `trusted-agent`, never `human:*` or `muse:*`.
+`known_conversations` entries register as `local:opencode:<conversation_id>`,
+kind `conversation`, parent `local:opencode:general`. Extra identities, for
+example subagents, ride in heartbeat as `identities: [{...}]`. Heartbeat
+response lists `identities_upserted` and `identities_rejected`.
+
+```http
+GET /relay/identities
+Authorization: Bearer <daemon token>
+```
+
+Returns `{"identities": [...]}`. Muse side: `relayctl identities`.
+
+Jobs carry `author_id`, default `muse:cloud`, plus an `author` identity
+snapshot for rendering. Unknown `author_id` is rejected at create. Results
+carry `author_id`, default `local:opencode:general`, plus `author` snapshot.
+A conversation reporting its own result sends
+`author_id: local:opencode:<conversation_id>`, which must already be
+registered by heartbeat, unknown authors are rejected. Routing is unchanged:
+`conversation_id` identifier, general chat intake, correct chat or new chat.
+
+Design background: `docs/multiagent-identity-rendering.md`.
