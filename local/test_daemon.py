@@ -174,6 +174,34 @@ class DaemonTests(unittest.TestCase):
         self.assertIn("[routing]", notices[0][1])
         self.assertIn("conversation_id=c11", notices[0][1])
 
+    def test_heartbeat_identities_local_only_with_subagent(self):
+        cfg_oc = FakeOpenCode()
+        sid = cfg_oc.create_session("general", self.tmp)
+        cfg_oc.session_active = lambda: {sid: {"type": "running"}}
+        d = make_daemon(self.tmp, oc=cfg_oc, current=sid)
+        d.cfg["subagents"] = [{"id": "b1", "display_name": "build one",
+                               "parent_id": "local:opencode:general"}]
+        p = d.heartbeat_payload()
+        ids = p["identities"]
+        self.assertTrue(all(i["agent_id"].startswith("local:") for i in ids))
+        self.assertTrue(all(i["trust"] == "trusted-agent" for i in ids))
+        general = [i for i in ids if i["agent_id"] == "local:opencode:general"][0]
+        self.assertEqual(general["presence"], "busy")
+        subs = [i for i in ids if i["kind"] == "subagent"]
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(subs[0]["parent_id"], "local:opencode:general")
+        self.assertEqual(subs[0]["color"], general["color"])  # family colour
+
+    def test_current_mode_author_is_general_for_unmapped_cid(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "j12", "conversation_id": "conv_relay_minted",
+                             "session_mode": "current", "folder": "proj", "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        self.assertEqual(env["conversation_id"], "conv_relay_minted")  # echoed for routing
+        self.assertEqual(env["author_id"], "local:opencode:general")  # registered author
+
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
         self.assertEqual(reg, {"code": "123456",

@@ -28,6 +28,11 @@ fully in-process: no ports, no network.
 import hashlib, json, os, re, secrets, shutil, subprocess, time, urllib.request, uuid
 from pathlib import Path
 
+try:
+    import identities as idm
+except ImportError:  # package import (local.daemon)
+    from . import identities as idm
+
 ROOT_DEFAULT = r"C:\Users\totot\Documents\antigravity_projects"
 LEASE_SECS = 120
 EXEC_TIMEOUT_SECS = 900
@@ -267,15 +272,70 @@ class Daemon:
                   "folder": e.get("folder_rel", "."), "title": e.get("title"),
                   "last_used": e.get("last_used_at")}
                  for cid, e in sorted(self.conversations.data.items())]
+        # General chat registers as a known conversation so results authored
+        # local:opencode:<general_conversation_id> are accepted by the relay.
+        gen_cid = self.cfg.get("general_conversation_id")
+        if gen_cid and general_sid and gen_cid not in self.conversations.data:
+            known.insert(0, {"conversation_id": gen_cid, "session_id": general_sid,
+                             "folder": self.cfg.get("current_folder_rel", "."),
+                             "title": self.cfg.get("general_title", "OpenCode general chat"),
+                             "last_used": time.time()})
         return {
             "machine": self.cfg.get("machine") or socket.gethostname(),
             "opencode_running": opencode_running,
             "general_session_id": general_sid,
             "general_folder": self.cfg.get("current_folder_rel", "."),
-            "general_conversation_id": self.cfg.get("general_conversation_id"),
+            "general_conversation_id": gen_cid,
             "busy": busy,
             "known_conversations": known,
+            "identities": self.heartbeat_identities(busy, opencode_running),
         }
+
+    def heartbeat_identities(self, busy=False, opencode_running=False):
+        """local:* identity specs for relay heartbeat upsert (never human/muse).
+
+        Relay auto-registers known_conversations as
+        local:opencode:<conversation_id>; here we send general + any
+        configured local subagents as extra identities.
+        """
+        seeds = {i["agent_id"]: i for i in idm.seed_identities(
+            self.cfg.get("current_session_id", ""),
+            self.cfg.get("general_title", ""))}
+        presence = "busy" if busy else ("idle" if opencode_running else "offline")
+
+        def spec(ident, pres):
+            av = ident.get("avatar") or {}
+            return {"agent_id": ident["agent_id"], "display_name": ident["display_name"],
+                    "kind": ident["kind"], "symbol": ident["symbol"],
+                    "avatar_seed": av.get("seed", ident["agent_id"]),
+                    "color": av.get("color", "#059669"),
+                    "parent_id": ident.get("parent_id"), "harness": ident.get("harness"),
+                    "device": ident.get("device") or self.cfg.get("machine"),
+                    "trust": "trusted-agent" if ident.get("trust") == "owner" else ident.get("trust"),
+                    "capabilities": ident.get("capabilities", []), "presence": pres}
+
+        out = []
+        general = seeds.get("local:opencode:general")
+        if general:
+            out.append(spec(general, presence))
+        for s in self.cfg.get("subagents", []) or []:
+            parent = s.get("parent_id", "local:opencode:general")
+            p = seeds.get(parent, general)
+            fam = (p.get("avatar") or {}).get("color") if p else "#059669"
+            sub = idm.subagent_identity(parent, s.get("id") or s.get("sub_id", "sub"),
+                                        s.get("display_name") or s.get("name", "subagent"), fam)
+            out.append(spec(sub, s.get("presence", "busy")))
+        return [o for o in out if o["agent_id"].startswith("local:")]
+
+    def result_author_id(self, conversation_id):
+        """Mapped conversations author their own results; current/general
+        jobs with an unmapped relay cid author as the general identity,
+        which the relay always has registered."""
+        if conversation_id and self.conversations.get(conversation_id):
+            return f"local:opencode:{conversation_id}"
+        if conversation_id == self.cfg.get("general_conversation_id"):
+            return f"local:opencode:{conversation_id}"
+        return "local:opencode:general"
 
     def routing_notice(self, job, cid, sid, folder_rel):
         """Short notice into general chat when work routes elsewhere.
@@ -384,7 +444,7 @@ class Daemon:
                 env = {"job_id": job["job_id"], "admission_id": admission_id,
                        "conversation_id": cid, "session_id": sid,
                        "folder": job.get("folder", "."),
-                       "author_id": f"local:opencode:{cid}" if cid else "local:opencode:general",
+                       "author_id": self.result_author_id(cid),
                        "status": "done",
                        "final_text": final, "files_changed": [], "tests_run": [],
                        "exact_error": None, "artifact_links": [], "next_step": None}
@@ -409,7 +469,7 @@ class Daemon:
         cid = conversation_id or job.get("conversation_id")
         return {"job_id": job["job_id"], "admission_id": admission_id,
                 "conversation_id": cid, "session_id": sid, "folder": job.get("folder", "."),
-                "author_id": f"local:opencode:{cid}" if cid else "local:opencode:general",
+                "author_id": self.result_author_id(cid),
                 "status": "failed", "final_text": "",
                 "files_changed": [], "tests_run": [], "artifact_links": [],
                 "exact_error": f"timeout after {timeout}s waiting for session result",
