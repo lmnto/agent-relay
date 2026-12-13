@@ -28,7 +28,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = 1
+VERSION = 2
 LEASE_SECONDS = 120
 HEARTBEAT_FRESH_SECONDS = 90
 EXPIRY_DAYS = 7
@@ -38,6 +38,31 @@ JOB_TYPES = {"task", "summarise_file", "code_change", "build_test", "local_check
 SESSION_MODES = {"new", "reuse", "current"}
 STATES = {"pending", "claimed", "admitted", "working", "done", "input_required", "dead", "cancelled"}
 LOCAL_ROOT = r"C:\Users\totot\Documents\antigravity_projects"
+IDENTITY_KINDS = {"human", "human-device", "agent", "subagent", "conversation",
+                  "web-agent", "machine-agent", "service"}
+TRUST_LEVELS = {"owner", "trusted-agent", "peer", "untrusted-output", "service"}
+PRESENCE_STATES = {"online", "busy", "idle", "offline"}
+AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,127}$")
+SEED_IDENTITIES = [
+    {"agent_id": "human:manto", "display_name": "Man To", "kind": "human",
+     "symbol": "MT", "avatar_seed": "human:manto", "color": "#2563eb",
+     "parent_id": None, "harness": "browser", "device": "windows-a",
+     "trust": "owner", "capabilities": ["approve", "type", "route"]},
+    {"agent_id": "muse:cloud", "display_name": "Muse", "kind": "agent",
+     "symbol": "M", "avatar_seed": "muse:cloud", "color": "#7c3aed",
+     "parent_id": None, "harness": "muse", "device": "cloud",
+     "trust": "trusted-agent",
+     "capabilities": ["research", "plan", "route", "report"]},
+    {"agent_id": "local:opencode:general", "display_name": "OpenCode general",
+     "kind": "agent", "symbol": "OC", "avatar_seed": "local:opencode:general",
+     "color": "#059669", "parent_id": None, "harness": "opencode",
+     "device": "windows-a", "trust": "trusted-agent",
+     "capabilities": ["code", "build", "test", "local-files"]},
+    {"agent_id": "vm:perihel", "display_name": "Perihel", "kind": "service",
+     "symbol": "PH", "avatar_seed": "vm:perihel", "color": "#d97706",
+     "parent_id": None, "harness": "relay", "device": "perihel-sync",
+     "trust": "service", "capabilities": ["relay", "digest", "queue"]},
+]
 
 
 def now():
@@ -143,9 +168,122 @@ class Relay:
                     used INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS identities (
+                    agent_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    avatar_seed TEXT NOT NULL,
+                    color TEXT NOT NULL,
+                    parent_id TEXT,
+                    harness TEXT,
+                    device TEXT,
+                    trust TEXT NOT NULL DEFAULT 'peer',
+                    capabilities_json TEXT NOT NULL DEFAULT '[]',
+                    presence TEXT NOT NULL DEFAULT 'offline',
+                    last_seen REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 INSERT OR IGNORE INTO daemon (id) VALUES (1);
                 """
             )
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
+            if "author_id" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN author_id TEXT NOT NULL DEFAULT 'muse:cloud'")
+            t = now()
+            for seed in SEED_IDENTITIES:
+                c.execute(
+                    """INSERT OR IGNORE INTO identities
+                       (agent_id, display_name, kind, symbol, avatar_seed, color,
+                        parent_id, harness, device, trust, capabilities_json,
+                        presence, last_seen, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (seed["agent_id"], seed["display_name"], seed["kind"],
+                     seed["symbol"], seed["avatar_seed"], seed["color"],
+                     seed["parent_id"], seed["harness"], seed["device"],
+                     seed["trust"], json.dumps(seed["capabilities"]),
+                     "online" if seed["agent_id"] == "vm:perihel" else "offline",
+                     t if seed["agent_id"] == "vm:perihel" else None, t, t))
+            c.execute(
+                """UPDATE identities SET presence='online', last_seen=?, updated_at=?
+                   WHERE agent_id='vm:perihel'""", (t, t))
+
+    # ---------- identities ----------
+    def _row_to_identity(self, row):
+        ident = dict(row)
+        ident["capabilities"] = json.loads(ident.pop("capabilities_json") or "[]")
+        ident["avatar"] = {"type": "initials", "seed": ident["avatar_seed"],
+                           "color": ident["color"], "symbol": ident["symbol"]}
+        ident["last_seen"] = iso(ident["last_seen"])
+        ident.pop("created_at", None)
+        ident.pop("updated_at", None)
+        return ident
+
+    def get_identity(self, agent_id):
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM identities WHERE agent_id=?",
+                            (agent_id,)).fetchone()
+        return self._row_to_identity(row) if row else None
+
+    def list_identities(self):
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT * FROM identities ORDER BY agent_id").fetchall()
+        return [self._row_to_identity(r) for r in rows]
+
+    def require_identity(self, agent_id):
+        ident = self.get_identity(agent_id) if agent_id else None
+        if not ident:
+            raise ValueError(f"unknown author_id: {agent_id}")
+        return ident
+
+    def upsert_identity(self, spec, conn=None):
+        agent_id = str(spec.get("agent_id") or "").strip()
+        if not AGENT_ID_RE.fullmatch(agent_id):
+            raise ValueError(f"invalid agent_id: {agent_id}")
+        kind = spec.get("kind") or "agent"
+        if kind not in IDENTITY_KINDS:
+            raise ValueError(f"kind not in allowlist: {kind}")
+        trust = spec.get("trust") or "peer"
+        if trust not in TRUST_LEVELS:
+            raise ValueError(f"trust not in allowlist: {trust}")
+        presence = spec.get("presence") or "offline"
+        if presence not in PRESENCE_STATES:
+            raise ValueError(f"presence not in allowlist: {presence}")
+        caps = spec.get("capabilities") or []
+        if not isinstance(caps, list) or not all(isinstance(x, str) for x in caps):
+            raise ValueError("capabilities must be a list of strings")
+        display = str(spec.get("display_name") or agent_id)[:80]
+        symbol = str(spec.get("symbol") or display[:2].upper())[:4]
+        t = now()
+        last_seen = spec.get("last_seen_epoch") or (t if presence != "offline" else None)
+        sql = """INSERT INTO identities
+                 (agent_id, display_name, kind, symbol, avatar_seed, color,
+                  parent_id, harness, device, trust, capabilities_json,
+                  presence, last_seen, created_at, updated_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                 display_name=excluded.display_name, kind=excluded.kind,
+                 symbol=excluded.symbol, avatar_seed=excluded.avatar_seed,
+                 color=excluded.color, parent_id=excluded.parent_id,
+                 harness=excluded.harness, device=excluded.device,
+                 trust=excluded.trust,
+                 capabilities_json=excluded.capabilities_json,
+                 presence=excluded.presence,
+                 last_seen=COALESCE(excluded.last_seen, identities.last_seen),
+                 updated_at=excluded.updated_at"""
+        params = (agent_id, display, kind, symbol,
+                  str(spec.get("avatar_seed") or agent_id),
+                  str(spec.get("color") or "#64748b"),
+                  spec.get("parent_id"), spec.get("harness"), spec.get("device"),
+                  trust, json.dumps(caps), presence, last_seen, t, t)
+        if conn is not None:
+            conn.execute(sql, params)
+        else:
+            with self.lock, self._conn() as c:
+                c.execute(sql, params)
+        return self.get_identity(agent_id) if conn is None else agent_id
 
     # ---------- jobs ----------
     def create_job(self, spec, origin="muse"):
@@ -171,6 +309,8 @@ class Relay:
         if not conversation_id:
             conversation_id = "conv_" + secrets.token_hex(8)
         folder = validate_folder(spec.get("folder"))
+        author_id = spec.get("author_id") or "muse:cloud"
+        self.require_identity(author_id)
         approval_required = bool(spec.get("approval_required"))
         limits = {
             "correspondence_rounds": 8,
@@ -186,16 +326,16 @@ class Relay:
             c.execute(
                 """INSERT INTO jobs (job_id, conversation_id, folder, create_folder,
                    session_mode, type, title, instruction, allow_write, allow_network,
-                   approval_required, approval_status, limits_json, origin, state,
+                   approval_required, approval_status, limits_json, origin, author_id, state,
                    max_attempts, created_at, expires_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?,?)""",
                 (
                     job_id, conversation_id, folder, int(bool(spec.get("create_folder"))),
                     session_mode, jtype, title, instruction,
                     int(bool(spec.get("allow_write"))), int(bool(spec.get("allow_network"))),
                     int(approval_required),
                     "pending" if approval_required else "not_required",
-                    json.dumps(limits), origin,
+                    json.dumps(limits), origin, author_id,
                     int(spec.get("max_attempts") or MAX_ATTEMPTS),
                     t, t + expiry_days * 86400, t,
                 ),
@@ -211,6 +351,8 @@ class Relay:
         job["limits"] = json.loads(job.pop("limits_json"))
         raw_result = job.pop("result_json")
         job["result"] = json.loads(raw_result) if raw_result else None
+        job.setdefault("author_id", "muse:cloud")
+        job["author"] = self.get_identity(job["author_id"])
         job["local_root"] = LOCAL_ROOT
         job["suggested_admission_id"] = deterministic_admission_id(job["job_id"])
         for k in ("created_at", "expires_at", "updated_at", "lease_expires_at"):
@@ -342,8 +484,66 @@ class Relay:
                      k.get("last_used") or t))
             pending = c.execute(
                 "SELECT COUNT(*) n FROM jobs WHERE state='pending'").fetchone()["n"]
+            # identity registry: daemon may only register local:* identities,
+            # never human or muse identities. Author is stamped by channel.
+            upserted, rejected = [], []
+            presence = "offline"
+            if spec.get("opencode_running"):
+                presence = "busy" if spec.get("busy") else "idle"
+            general = self.get_identity("local:opencode:general") or {}
+            try:
+                self.upsert_identity({
+                    "agent_id": "local:opencode:general",
+                    "display_name": general.get("display_name", "OpenCode general"),
+                    "kind": "agent", "symbol": general.get("symbol", "OC"),
+                    "avatar_seed": "local:opencode:general",
+                    "color": general.get("color", "#059669"),
+                    "harness": "opencode",
+                    "device": spec.get("machine") or general.get("device"),
+                    "trust": "trusted-agent",
+                    "capabilities": general.get("capabilities", []),
+                    "presence": presence}, conn=c)
+                upserted.append("local:opencode:general")
+            except ValueError as e:
+                rejected.append(str(e))
+            for k in known:
+                cid = k.get("conversation_id")
+                if not cid:
+                    continue
+                aid = f"local:opencode:{cid}"
+                try:
+                    self.upsert_identity({
+                        "agent_id": aid,
+                        "display_name": k.get("title") or cid,
+                        "kind": "conversation", "symbol": "OC",
+                        "avatar_seed": aid, "color": "#059669",
+                        "parent_id": "local:opencode:general",
+                        "harness": "opencode",
+                        "device": spec.get("machine"),
+                        "trust": "trusted-agent",
+                        "capabilities": ["code", "build", "test"],
+                        "presence": presence}, conn=c)
+                    upserted.append(aid)
+                except ValueError as e:
+                    rejected.append(str(e))
+            for ident in spec.get("identities") or []:
+                aid = str((ident or {}).get("agent_id") or "")
+                if not aid.startswith("local:"):
+                    rejected.append(f"daemon may not register identity: {aid}")
+                    continue
+                try:
+                    # daemon-registered locals are capped at trusted-agent
+                    spec_i = dict(ident)
+                    if spec_i.get("trust") == "owner":
+                        spec_i["trust"] = "trusted-agent"
+                    self.upsert_identity(spec_i, conn=c)
+                    upserted.append(aid)
+                except ValueError as e:
+                    rejected.append(str(e))
         return {"ok": True, "server_time": iso(t), "pending": pending,
-                "lease_seconds": LEASE_SECONDS}
+                "lease_seconds": LEASE_SECONDS,
+                "identities_upserted": upserted,
+                "identities_rejected": rejected}
 
     def daemon_status(self):
         with self._conn() as c:
@@ -446,7 +646,11 @@ class Relay:
         job = self.get_job(job_id)
         if not job:
             return None
+        author_id = spec.get("author_id") or "local:opencode:general"
+        author = self.require_identity(author_id)
         envelope = {
+            "author_id": author_id,
+            "author": author,
             "job_id": job_id,
             "conversation_id": job["conversation_id"],
             "folder": job["folder"],
@@ -522,6 +726,10 @@ def make_handler(relay):
                 if path == "/relay/health":
                     return self._send(200, {"ok": True, "service": "agent-relay",
                                             "version": VERSION})
+                if path == "/relay/identities":
+                    if not self._daemon_auth():
+                        return self._send(401, {"error": "daemon token rejected"})
+                    return self._send(200, {"identities": relay.list_identities()})
                 m = re.fullmatch(r"/relay/jobs/([^/]+)", path)
                 if m:
                     if not self._daemon_auth():
@@ -599,6 +807,7 @@ def relayctl(argv):
     c.add_argument("--allow-write", action="store_true")
     c.add_argument("--allow-network", action="store_true")
     c.add_argument("--approval-required", action="store_true")
+    c.add_argument("--author-id", default="muse:cloud")
 
     ls = sub.add_parser("list")
     ls.add_argument("--state")
@@ -617,6 +826,7 @@ def relayctl(argv):
             s.add_argument("--reason", default="cancelled by muse")
 
     sub.add_parser("daemon-status")
+    sub.add_parser("identities")
 
     args = p.parse_args(argv)
     relay = Relay(args.db)
@@ -628,6 +838,7 @@ def relayctl(argv):
             "create_folder": args.create_folder, "allow_write": args.allow_write,
             "allow_network": args.allow_network,
             "approval_required": args.approval_required,
+            "author_id": args.author_id,
         })
     elif args.cmd == "list":
         out = relay.list_jobs(args.state, args.limit)
@@ -643,6 +854,8 @@ def relayctl(argv):
         out = relay.cancel_job(args.job_id, args.reason)
     elif args.cmd == "daemon-status":
         out = relay.daemon_status()
+    elif args.cmd == "identities":
+        out = relay.list_identities()
     else:
         out = None
     print(json.dumps(out, indent=2))
