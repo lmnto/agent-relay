@@ -56,11 +56,16 @@ def make_packet(*, round_no, from_agent, to_agent, conversation_id, job_id,
 def complete_hop(packet, agent_id, session_id=None, summary=None, next_step=None):
     """Return the next packet copy after `agent_id` completes its hop."""
     nxt = json.loads(json.dumps(packet))
+    new_round = int(packet.get("round") or 0) + 1
+    nxt["round"] = new_round
     nxt["from_agent"] = agent_id
-    nxt["hop_count"] = int(packet.get("hop_count", 1)) + 1
+    # packet_id is deterministic over round|from|job: recompute for the new hop
+    # so the completed packet still validates (id changes with round/from).
+    nxt["packet_id"] = packet_id(new_round, agent_id, packet.get("job_id"))
+    nxt["hop_count"] = int(packet.get("hop_count") or 1) + 1
     if session_id:
         nxt.setdefault("session_ids", {})[agent_id] = session_id
-    marker = marker_for(packet.get("round", 0) + 1, agent_id)
+    marker = marker_for(new_round, agent_id)
     nxt["markers"] = list(packet.get("markers") or []) + [marker]
     if summary is not None:
         nxt["summary"] = str(summary)[:500]
@@ -83,11 +88,30 @@ def validate(packet, seen_ids=None, now=None):
                   "conversation_id", "job_id", "expires_at"):
         if packet.get(field) in (None, ""):
             errors.append(f"missing field: {field}")
+    # Type guards (bool is not int): never raise on malformed packets.
+    if type(packet.get("round")) is not int and packet.get("round") is not None:
+        errors.append("round must be int")
+    if not isinstance(packet.get("expires_at"), (int, float)) or isinstance(packet.get("expires_at"), bool):
+        if packet.get("expires_at") is not None:
+            errors.append("expires_at must be a number")
+    if type(packet.get("hop_count")) is not int and packet.get("hop_count") is not None:
+        errors.append("hop_count must be int")
     if len(str(packet.get("summary") or "")) > 500:
         errors.append("summary exceeds 500 chars")
-    for m in packet.get("markers") or []:
+    if len(str(packet.get("next_step") or "")) > 500:
+        errors.append("next_step exceeds 500 chars")
+    tests_run = packet.get("tests_run") or []
+    if not isinstance(tests_run, list) or len(tests_run) > 50:
+        errors.append("tests_run exceeds 50 entries")
+    elif any(len(str(t)) > 200 for t in tests_run):
+        errors.append("tests_run entry exceeds 200 chars")
+    markers = packet.get("markers") or []
+    for m in markers:
         if not MARKER_RE.match(str(m)):
             errors.append(f"bad marker format: {m}")
+    expected_marker = marker_for(packet.get("round") or 0, packet.get("from_agent") or "")
+    if expected_marker not in markers:
+        errors.append(f"missing marker for round/from: {expected_marker}")
     for a in packet.get("artifacts") or []:
         if isinstance(a, dict):
             if "content" in a or "blob" in a:

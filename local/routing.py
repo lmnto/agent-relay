@@ -23,7 +23,14 @@ AVAILABLE = {"online", "idle", "busy"}
 
 
 def _by_id(cards):
-    return {c.get("agent_id"): c for c in cards or []}
+    out = {}
+    for c in cards or []:
+        if not isinstance(c, dict):  # None / malformed entries never crash
+            continue
+        aid = c.get("agent_id")
+        if aid and aid not in out:  # duplicate cards: first wins
+            out[aid] = c
+    return out
 
 
 def _available(card, now=None):
@@ -41,7 +48,7 @@ def decide(task_type, cards, now=None):
     """Return {assignee, tool, reason}. assignee None means: release with
     reason as the exact error (never execute out-of-lane)."""
     by = _by_id(cards)
-    t = str(task_type or "").lower()
+    t = str(task_type or "").strip().lower()
     if t in WRITE_TYPES:
         if _available(by.get(LOCAL), now):
             return {"assignee": LOCAL, "tool": None,
@@ -82,6 +89,8 @@ def decide(task_type, cards, now=None):
 
 def check_assignee(job, self_id):
     """Exact release error when a job lands on the wrong daemon, else None."""
+    if not isinstance(job, dict):
+        return f"assignee mismatch: missing/invalid job for daemon {self_id}"
     assignee = job.get("assignee") or job.get("to_agent")
     if assignee and assignee != self_id:
         return (f"assignee mismatch: job assigned to {assignee}, "

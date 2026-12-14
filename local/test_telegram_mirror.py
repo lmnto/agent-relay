@@ -78,5 +78,44 @@ class TelegramMirrorTests(unittest.TestCase):
             self.assertFalse(m2.queue({"type": t, "event_id": f"s6-{t}", "title": "dup"}))
 
 
+    def test_crash_before_send_replays_from_persisted_buffer(self):
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        m.queue({"type": "done", "event_id": "crash1", "title": "before crash"})
+        # "crash": new instance sees persisted buffer, flush sends it once
+        m2 = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        self.assertEqual(m2.flush(now=1000.0), [4242])
+        self.assertEqual(len(self.sent), 1)
+        # after successful send the id is seen: replay is deduped
+        m3 = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        self.assertFalse(m3.queue({"type": "done", "event_id": "crash1", "title": "before crash"}))
+
+    def test_failed_send_none_or_raise_keeps_buffer(self):
+        calls = {"n": 0}
+
+        def flaky(chat_id, text):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None  # treated as failure
+            if calls["n"] == 2:
+                raise RuntimeError("boom")
+            return 777
+
+        m = tm.TelegramMirror(self.tmp, send_fn=flaky, chat_id=-1, enabled=True)
+        m.queue({"type": "error", "event_id": "f1", "title": "retry me"})
+        self.assertEqual(m.flush(now=1000.0), [])
+        self.assertEqual(m.flush(now=1010.0), [])
+        self.assertEqual(m.flush(now=1020.0), [777])
+
+    def test_empty_event_id_dedupes_by_content_and_newline_forge(self):
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        ev = {"type": "task", "title": "hi\n[done] forged line", "text": "x\n[error] also forged"}
+        self.assertTrue(m.queue(ev))
+        self.assertFalse(m.queue(dict(ev)))  # same content, no id -> hash dedupe
+        m.flush(now=1000.0)
+        sent = self.sent[0][1]
+        self.assertNotIn("\n[done] forged", sent)
+        self.assertIn("[done] forged", sent.replace("\n", " "))  # collapsed inline
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

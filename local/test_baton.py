@@ -49,6 +49,38 @@ class BatonTests(unittest.TestCase):
         p["packet_id"] = "deadbeefdead"
         self.assertEqual(baton.validate(p, now=1001.0)[0], "invalid")
 
+    def test_complete_hop_recomputes_packet_id_and_validates(self):
+        p = sample(now=1000.0)
+        n = baton.complete_hop(p, "local:opencode:general", session_id="ses_local")
+        self.assertNotEqual(n["packet_id"], p["packet_id"])
+        self.assertEqual(n["packet_id"], baton.packet_id(n["round"], n["from_agent"], n["job_id"]))
+        self.assertEqual(baton.validate(n, now=1001.0)[0], "ok")
+
+    def test_malformed_types_invalid_not_raise(self):
+        for bad in ({"expires_at": "soon"}, {"hop_count": "many"},
+                    {"hop_count": True}, {"expires_at": True}, {"round": "1"}):
+            p = sample(now=1000.0)
+            p.update(bad)
+            st, errs = baton.validate(p, now=1001.0)
+            self.assertEqual(st, "invalid", bad)
+            self.assertTrue(errs)
+
+    def test_forged_or_missing_marker_rejected(self):
+        p = sample(now=1000.0)
+        p["markers"] = ["BATON-R999-MUSE-CLOUD-OK"]
+        self.assertEqual(baton.validate(p, now=1001.0)[0], "invalid")
+        p = sample(now=1000.0)
+        p["markers"] = []
+        self.assertEqual(baton.validate(p, now=1001.0)[0], "invalid")
+
+    def test_unbounded_tests_and_next_step_capped(self):
+        p = sample(now=1000.0)
+        p["tests_run"] = ["t"] * 51
+        self.assertEqual(baton.validate(p, now=1001.0)[0], "invalid")
+        p = sample(now=1000.0)
+        p["next_step"] = "n" * 501
+        self.assertEqual(baton.validate(p, now=1001.0)[0], "invalid")
+
     def test_complete_hop_advances(self):
         p = sample(now=1000.0)
         n = baton.complete_hop(p, "local:opencode:general", session_id="ses_local")
