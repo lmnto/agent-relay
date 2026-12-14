@@ -255,15 +255,26 @@ class Bridge:
         for msg in msgs:
             if msg["seq"] <= cursor:
                 continue
-            self.state[cursor_key] = msg["seq"]
-            cursor = msg["seq"]
             if self._handle_claim_command(msg, room):
+                self.state[cursor_key] = msg["seq"]
+                cursor = msg["seq"]
                 continue
             body = bus_msg_to_relay_body(msg, room)
             if body is None:
+                self.state[cursor_key] = msg["seq"]
+                cursor = msg["seq"]
                 continue
             body["kind"] = relay_kind
-            self.relay._call("POST", "/relay/events", body, timeout=20)
+            if relay_kind == "ping":
+                body["mentions"] = ["muse:cloud"]  # relay v4: ping requires a mention
+            try:
+                self.relay._call("POST", "/relay/events", body, timeout=20)
+            except Exception:
+                self.state[cursor_key] = cursor  # advance only after success
+                self.save()
+                raise
+            self.state[cursor_key] = msg["seq"]
+            cursor = msg["seq"]
             sent += 1
         self.save()
         return sent

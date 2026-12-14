@@ -160,6 +160,27 @@ class BridgeTests(unittest.TestCase):
         b._last_jobs_poll = 0
         self.assertEqual(b.poll_jobs_to_bus(min_interval_s=0), 0)
 
+    def test_failed_forward_does_not_advance_cursor_and_ping_mentions(self):
+        hist = "[40] chat human@telegram (#project:agent-bus): hello relay\n"
+        relay = FakeRelay([])
+        state = {"fail": True}
+
+        def flaky(method, path, body, timeout=None):
+            if state["fail"]:
+                raise RuntimeError("400 ping requires at least one mention")
+            relay.posts.append((method, path, body))
+            return {"event_id": "evt_x", "seq": 99}
+
+        relay._call = flaky
+        b = make_bridge(self.tmp, relay, FakeBus(hist))
+        b.state["bus_seq_project"] = 39
+        with self.assertRaises(RuntimeError):
+            b._poll_bus_room("#project:agent-bus", "bus_seq_project", "ping")
+        self.assertEqual(b.state["bus_seq_project"], 39)  # not advanced on failure
+        state["fail"] = False
+        self.assertEqual(b._poll_bus_room("#project:agent-bus", "bus_seq_project", "ping"), 1)
+        self.assertEqual(relay.posts[0][2]["mentions"], ["muse:cloud"])
+
     def test_cursor_persists(self):
         relay = FakeRelay([{"seq": 5, "author_id": "muse:cloud", "kind": "ping", "body": "x"}])
         b = make_bridge(self.tmp, relay, FakeBus())
