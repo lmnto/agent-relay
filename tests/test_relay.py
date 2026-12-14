@@ -897,5 +897,377 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(row[0], relay_mod.sha(TOKEN))
         self.assertEqual(row[1], "old-pc")
 
+    # ---------- health-fix (Perihel review) ----------
+    def test_health_approval_bypass_blocked(self):
+        job = self.relay.create_job({"title": "t", "instruction": "x",
+                                      "folder": ".", "approval_required": True})
+        with self.assertRaises(ValueError):
+            self.relay.admitted(job["job_id"], "adm_bypass")
+        self.assertEqual(self.relay.get_job(job["job_id"])["state"], "pending")
+        with self.assertRaises(ValueError):
+            self.relay.result(job["job_id"],
+                              {"status": "done", "final_text": "bypass"})
+        self.relay.approve_job(job["job_id"])
+        out = self.relay.admitted(job["job_id"], "adm_ok")
+        self.assertEqual(out["state"], "admitted")
+        out = self.relay.result(job["job_id"],
+                                {"status": "done", "final_text": "ok"})
+        self.assertEqual(out["state"], "done")
+        with self.assertRaises(ValueError):
+            self.relay.admitted(job["job_id"], "adm_ok")
+
+    def test_health_result_on_cancelled_blocked(self):
+        job = self.relay.create_job({"title": "t", "instruction": "x",
+                                      "folder": "."})
+        self.relay.cancel_job(job["job_id"])
+        self.assertEqual(self.relay.get_job(job["job_id"])["state"], "cancelled")
+        with self.assertRaises(ValueError):
+            self.relay.result(job["job_id"],
+                              {"status": "done", "final_text": "late"})
+        with self.assertRaises(ValueError):
+            self.relay.release(job["job_id"], "too late")
+        with self.assertRaises(ValueError):
+            self.relay.admitted(job["job_id"], "adm_late")
+
+    def test_health_approve_done_rejected_and_reject_emits_event(self):
+        job = self.relay.create_job({"title": "t", "instruction": "x",
+                                      "folder": ".", "approval_required": True})
+        self.relay.approve_job(job["job_id"])
+        self.relay.result(job["job_id"],
+                          {"status": "done", "final_text": "done"})
+        with self.assertRaises(ValueError):
+            self.relay.approve_job(job["job_id"])
+        gated = self.relay.create_job({"title": "g", "instruction": "x",
+                                       "folder": ".", "approval_required": True})
+        out = self.relay.reject_job(gated["job_id"], "not now")
+        self.assertEqual(out["state"], "cancelled")
+        self.assertEqual(out["approval_status"], "rejected")
+        evs = [e for e in self.relay.list_events(limit=50)["events"]
+               if e["job_id"] == gated["job_id"] and e["kind"] == "approval"]
+        self.assertTrue(evs)
+        self.assertIn("rejected", evs[-1]["body"])
+        with self.assertRaises(ValueError):
+            self.relay.approve_job(gated["job_id"])
+
+    def test_health_restore_truncated_backup_fails(self):
+        self.relay.create_job({"title": "keep", "instruction": "x",
+                                "folder": "."})
+        bk = os.path.join(self.tmp.name, "bk.db")
+        self.relay.backup_db(bk)
+        truncated = os.path.join(self.tmp.name, "truncated.db")
+        with open(bk, "rb") as f:
+            data = f.read(100)
+        with open(truncated, "wb") as f:
+            f.write(data)
+        with self.assertRaises(ValueError):
+            self.relay.restore_test(
+                truncated, os.path.join(self.tmp.name, "bad-restored.db"))
+        dest = os.path.join(self.tmp.name, "restored.db")
+        out = self.relay.restore_test(bk, dest)
+        self.assertEqual(out["integrity"], "ok")
+        self.assertEqual(out["jobs"], 1)
+        with self.assertRaises(ValueError):
+            self.relay.restore_test(bk, dest)
+        out = self.relay.restore_test(bk, dest, overwrite=True)
+        self.assertEqual(out["integrity"], "ok")
+        link = os.path.join(self.tmp.name, "live-link.db")
+        os.symlink(self.db, link)
+        with self.assertRaises(ValueError):
+            self.relay.restore_test(bk, link, overwrite=True)
+
+    def test_health_secret_in_release_and_uncovered_paths(self):
+        fake = "ghp_" + "A" * 36
+        job = self.relay.create_job({"title": "t", "instruction": "x",
+                                      "folder": "."})
+        with self.assertRaises(ValueError) as cm:
+            self.relay.release(job["job_id"], fake)
+        self.assertNotIn(fake, str(cm.exception))
+        self.assertIn("github token", str(cm.exception))
+        with self.assertRaises(ValueError):
+            self.relay.reject_job(job["job_id"], fake)
+        with self.assertRaises(ValueError):
+            self.relay.cancel_job(job["job_id"], fake)
+        for spec in (
+                {"status": "done", "final_text": "ok",
+                 "tests_run": [{"name": fake}]},
+                {"status": "done", "final_text": "ok", "artifact_links": [fake]},
+                {"status": "done", "final_text": "ok", "next_step": fake},
+                {"status": "done", "final_text": "ok", "session_id": fake}):
+            with self.assertRaises(ValueError) as cm:
+                self.relay.result(job["job_id"], spec)
+            self.assertNotIn(fake, str(cm.exception))
+        self.pair_and_heartbeat()
+        for body in (
+                {"machine": fake, "opencode_running": True},
+                {"machine": "test-pc", "opencode_running": True,
+                 "general_folder": fake},
+                {"machine": "test-pc", "opencode_running": True,
+                 "known_conversations": [{
+                     "conversation_id": "conv_x", "session_id": "s",
+                     "folder": ".", "title": fake}]},
+                {"machine": "test-pc", "opencode_running": True,
+                 "known_conversations": [{
+                     "conversation_id": "conv_x", "session_id": "s",
+                     "folder": fake, "title": "ok"}]}):
+            status, out = self.call("POST", "/relay/daemon/heartbeat", body,
+                                    token=TOKEN)
+            self.assertEqual(status, 400, out)
+            self.assertNotIn(fake, json.dumps(out))
+            self.assertIn("github token", json.dumps(out))
+
+    def test_health_folder_windows_and_limits(self):
+        for bad in (".. ", "a./b", "a /b", "x" * 129,
+                    "/".join(["a"] * 17), "a/\x01b", "a\x7fb"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                relay_mod.validate_folder(bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.relay.create_job({"title": "t", "instruction": "x",
+                                       "folder": bad})
+        ok = self.relay.create_job({
+            "title": "t", "instruction": "x",
+            "folder": "/".join(["a" * 128] + ["b"] * 15)})
+        self.assertEqual(len(ok["folder"].split("/")), 16)
+        # heartbeat folders validated the same; invalid go to rejected list
+        self.pair_and_heartbeat()
+        status, out = self.call("POST", "/relay/daemon/heartbeat", {
+            "machine": "test-pc", "opencode_running": True,
+            "general_folder": ".. ",
+            "known_conversations": [{
+                "conversation_id": "conv_bad", "session_id": "ses_bad",
+                "folder": "bad./x", "title": "Bad"}]}, token=TOKEN)
+        self.assertEqual(status, 200, out)
+        rejected = out.get("folders_rejected") or []
+        self.assertTrue(any("general_folder" in r for r in rejected), out)
+        self.assertTrue(any("conv_bad" in r for r in rejected), out)
+        self.assertTrue(out.get("identities_rejected"))
+        conv_ids = [c["conversation_id"] for c in
+                    self.relay.daemon_status()["known_conversations"]]
+        self.assertNotIn("conv_bad", conv_ids)
+        self.assertNotEqual(
+            self.relay.daemon_status().get("general_folder"), ".. ")
+
+    def test_health_egress_304_and_thread_lock(self):
+        self.pair_and_heartbeat()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/relay/identities",
+            headers={"Authorization": f"Bearer {TOKEN}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            etag = r.headers.get("ETag")
+        base = self.relay.egress_status()["bytes_out_estimate"]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/relay/identities",
+            headers={"Authorization": f"Bearer {TOKEN}",
+                     "If-None-Match": etag,
+                     "X-Forwarded-For": "203.0.113.1"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 304)
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 304)
+        self.assertEqual(
+            self.relay.egress_status()["bytes_out_estimate"] - base, 512)
+        base = self.relay.egress_status()["bytes_out_estimate"]
+
+        def hammer():
+            for _ in range(100):
+                self.relay.record_egress(10)
+
+        threads = [threading.Thread(target=hammer) for _ in range(10)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(
+            self.relay.egress_status()["bytes_out_estimate"] - base, 10000)
+
+    # ---------- egress alerts: thresholds both bases, fire once ----------
+    def _egress_alert_events(self, relay=None):
+        relay = relay or self.relay
+        evs = relay.list_events(kind="alert", limit=200)["events"]
+        return [e for e in evs if "egress alert" in e["body"]]
+
+    def test_egress_alerts_thresholds_both_bases_fire_once(self):
+        relay = self.relay
+        st = relay.egress_status()
+        # status fields before any crossing
+        self.assertEqual(st["pct_of_1gb"], 0.0)
+        self.assertEqual(st["free_limit_bytes"], 1_000_000_000)
+        self.assertEqual(st["thresholds"],
+                         [10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100])
+        self.assertEqual(st["thresholds_fired"], [])
+        self.assertEqual(st["thresholds_fired_by_basis"],
+                         {"800MB": [], "1GB": []})
+        self.assertEqual(st["next_threshold"], 10)
+        self.assertEqual(st["next_thresholds"], {"800MB": 10, "1GB": 10})
+        used = st["bytes_out_estimate"]
+
+        def advance(to_used):
+            nonlocal used
+            relay.record_egress(to_used - used)
+            used = to_used
+            return relay.egress_status()
+
+        def alert_event(basis, thr):
+            hits = [e for e in self._egress_alert_events()
+                    if f"basis={basis}" in e["body"]
+                    and f"threshold={thr}%" in e["body"]]
+            self.assertEqual(len(hits), 1, (basis, thr, hits))
+            return hits[0]
+
+        # 10% of the 800MB budget fires first; 1GB basis not yet due.
+        st = advance(80_000_000)
+        self.assertEqual(st["bytes_out_estimate"], 80_000_000)
+        self.assertEqual(st["pct"], 10.0)
+        self.assertEqual(st["pct_of_1gb"], 8.0)
+        self.assertEqual(st["thresholds_fired_by_basis"]["800MB"], [10])
+        self.assertEqual(st["thresholds_fired_by_basis"]["1GB"], [])
+        self.assertEqual(st["next_threshold"], 20)
+        self.assertEqual(st["next_thresholds"], {"800MB": 20, "1GB": 10})
+        ev = alert_event("800MB", 10)
+        self.assertEqual(ev["project_id"], "agent-bus")
+        self.assertEqual(ev["kind"], "alert")
+        self.assertEqual(ev["author_id"], "vm:perihel")
+        self.assertIn("basis=800MB", ev["body"])
+        self.assertIn("threshold=10%", ev["body"])
+        self.assertIn("bytes_used=80000000", ev["body"])
+        self.assertIn(f"month={st['month']}", ev["body"])
+        self.assertIn("level=warn", ev["body"])
+        self.assertIn("notify=deferred", ev["body"])
+        # thresholds_fired list entries carry basis/threshold/bytes/month
+        entry = [t for t in st["thresholds_fired"]
+                 if t["basis"] == "800MB" and t["threshold"] == 10][0]
+        self.assertEqual(entry["bytes"], 80_000_000)
+        self.assertEqual(entry["month"], st["month"])
+        self.assertIsNotNone(entry["fired_at"])
+        # simulated recrossing / status re-checks must not refire
+        relay.egress_status()
+        relay.record_egress(1)
+        used += 1
+        relay.egress_status()
+        alert_event("800MB", 10)
+        self.assertEqual(len(self._egress_alert_events()), 1)
+
+        # 10% of 1GB fires at 100MB; 20% of each basis at 160MB / 200MB.
+        st = advance(100_000_000)
+        self.assertEqual(st["thresholds_fired_by_basis"]["1GB"], [10])
+        self.assertIn("level=warn", alert_event("1GB", 10)["body"])
+        st = advance(160_000_000)
+        self.assertIn(20, st["thresholds_fired_by_basis"]["800MB"])
+        self.assertIn("level=warn", alert_event("800MB", 20)["body"])
+        self.assertEqual(st["next_thresholds"]["1GB"], 20)
+        st = advance(200_000_000)
+        self.assertIn(20, st["thresholds_fired_by_basis"]["1GB"])
+        alert_event("1GB", 20)
+        # exactly the due thresholds so far, one event each, per basis
+        self.assertEqual(st["thresholds_fired_by_basis"],
+                         {"800MB": [10, 20], "1GB": [10, 20]})
+        self.assertEqual(st["pct_of_1gb"], 20.0)
+
+        # 95% of the 800MB budget: critical; 100% same basis at 800MB used.
+        st = advance(760_000_000)
+        self.assertEqual(st["pct"], 95.0)
+        self.assertEqual(st["pct_of_1gb"], 76.0)
+        self.assertEqual(st["next_threshold"], 100)
+        self.assertIn("level=critical", alert_event("800MB", 95)["body"])
+        self.assertIn("bytes_used=760000000",
+                      alert_event("800MB", 95)["body"])
+        st = advance(800_000_000)
+        self.assertIn("level=critical", alert_event("800MB", 100)["body"])
+        self.assertIsNone(st["next_threshold"])
+        self.assertEqual(st["next_thresholds"]["800MB"], None)
+
+        # 95% of the 1GB free limit at 950MB used: critical on that basis.
+        st = advance(950_000_000)
+        self.assertEqual(st["pct_of_1gb"], 95.0)
+        self.assertEqual(st["pct"], 118.75)
+        self.assertIn(95, st["thresholds_fired_by_basis"]["1GB"])
+        self.assertIn("basis=1GB", alert_event("1GB", 95)["body"])
+        self.assertIn("level=critical", alert_event("1GB", 95)["body"])
+        self.assertIn("bytes_used=950000000",
+                      alert_event("1GB", 95)["body"])
+        self.assertEqual(st["next_thresholds"]["1GB"], 100)
+
+        # No refire: persisted rows unique per (month, basis, threshold),
+        # one relay event per row, and a reopened Relay still does not
+        # refire on status.
+        before = self._egress_alert_events()
+        relay.egress_status()
+        relay.record_egress(12345)
+        relay.egress_status()
+        self.assertEqual(len(self._egress_alert_events()), len(before))
+        with sqlite3.connect(self.db) as c:
+            rows = c.execute(
+                "SELECT basis, threshold, COUNT(*) n FROM egress_alerts "
+                "WHERE month=? GROUP BY basis, threshold",
+                (st["month"],)).fetchall()
+            prow = c.execute("PRAGMA table_info(egress_alerts)").fetchall()
+        self.assertTrue(rows)
+        for _, _, n in rows:
+            self.assertEqual(n, 1)
+        self.assertEqual(len(before), len(rows))
+        self.assertEqual({r[1] for r in prow},
+                         {"month", "basis", "threshold", "bytes", "fired_at"})
+        pk = {r[1]: r[5] for r in prow}
+        self.assertEqual({pk["month"], pk["basis"], pk["threshold"]},
+                         {1, 2, 3})
+        again = relay_mod.Relay(self.db)
+        st2 = again.egress_status()
+        self.assertEqual(st2["thresholds_fired_by_basis"],
+                         st["thresholds_fired_by_basis"])
+        self.assertEqual(len(self._egress_alert_events(again)), len(before))
+
+    def test_egress_95_blocks_nonessential_post_but_heartbeat_ok(self):
+        self.pair_and_heartbeat()
+        job = self.relay.create_job({"title": "essential", "instruction": "x",
+                                     "folder": "."})
+        base = self.relay.egress_status()["bytes_out_estimate"]
+        budget = self.relay.egress_budget_bytes
+        self.relay.record_egress(budget * 95 // 100 - base)
+        st = self.relay.egress_status()
+        self.assertGreaterEqual(st["pct"], 95)
+        # bulk GET reads stay blocked (already blocked at 90)
+        status, out = self.call("GET", "/relay/jobs", token=TOKEN)
+        self.assertEqual(status, 429, out)
+        self.assertIn("egress", out)
+        # nonessential event POSTs blocked at 95, with egress info
+        for kind in ("broadcast", "ping", "note", "output"):
+            spec = {"kind": kind, "body": "nonessential"}
+            if kind == "ping":
+                spec["mentions"] = ["muse:cloud"]
+            status, out = self.call("POST", "/relay/events", spec,
+                                    token=TOKEN)
+            self.assertEqual(status, 429, (kind, out))
+            self.assertGreaterEqual(out["egress"]["pct"], 95)
+            self.assertIn("95%", out["error"])
+        blocked = [e for e in self.relay.list_events(limit=200)["events"]
+                   if e["body"] == "nonessential"]
+        self.assertEqual(blocked, [])
+        # exempt event kinds still pass
+        for kind in ("status", "approval", "alert"):
+            status, out = self.call("POST", "/relay/events",
+                                    {"kind": kind, "body": f"exempt {kind}"},
+                                    token=TOKEN)
+            self.assertEqual(status, 201, (kind, out))
+        # bids are nonessential: blocked like other events
+        status, out = self.call("POST", f"/relay/jobs/{job['job_id']}/bid",
+                                {"body": "bid at 95"}, token=TOKEN)
+        self.assertEqual(status, 429, out)
+        self.assertIn("egress", out)
+        # daemon heartbeat / claim / result remain essential and work
+        status, out = self.call("POST", "/relay/daemon/heartbeat",
+                                {"machine": "test-pc",
+                                 "opencode_running": True}, token=TOKEN)
+        self.assertEqual(status, 200, out)
+        status, out = self.call("POST", "/relay/daemon/claim",
+                                {"wait_seconds": 0}, token=TOKEN)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["job"]["job_id"], job["job_id"])
+        status, out = self.call(
+            "POST", f"/relay/jobs/{job['job_id']}/result",
+            {"status": "done", "final_text": "essential result"},
+            token=TOKEN)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["state"], "done")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
