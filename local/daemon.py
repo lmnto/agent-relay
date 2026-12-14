@@ -205,6 +205,10 @@ class RelayClient:
     def post_result(self, job_id, envelope):
         return self._call("POST", f"/relay/jobs/{job_id}/result", envelope)
 
+    def list_jobs(self, state=None, limit=50):
+        q = f"?limit={limit}" + (f"&state={state}" if state else "")
+        return self._call("GET", f"/relay/jobs{q}").get("jobs") or []
+
     def release(self, job_id, error):
         return self._call("POST", f"/relay/jobs/{job_id}/release",
                           {"exact_error": str(error)[:500]})
@@ -453,8 +457,75 @@ class Daemon:
 
         envelope = self.wait_for_result(job, sid, admission_id, admitted_after_ms,
                                         conversation_id=cid)
+        if envelope.get("status") == "failed" and str(envelope.get("exact_error", "")).startswith("timeout"):
+            # Bounded timeout: release explicitly with the exact error instead
+            # of posting a failed result, so the job reclaims cleanly.
+            self.relay.release(job_id, envelope["exact_error"])
+            envelope["status"] = "released"
+            return envelope
         self.relay.post_result(job_id, envelope)
         return envelope
+
+    def resume_orphans(self):
+        """Adopt claimed/admitted jobs left by a previous daemon instance.
+
+        A daemon restart during result-wait used to orphan the admitted job
+        forever: heartbeat extends its lease globally while the new instance
+        only claims pending jobs. On startup: claimed (never ack-admitted)
+        jobs are released for reclaim; admitted jobs resume result capture
+        against the recorded admission_id (deterministic id prevents any
+        double injection — we never re-admit here).
+        """
+        resumed = []
+        list_jobs = getattr(self.relay, "list_jobs", None)
+        if list_jobs is None:
+            return resumed
+        for state in ("admitted", "claimed"):
+            try:
+                jobs = list_jobs(state=state) or []
+            except Exception:
+                jobs = []
+            for job in jobs:
+                job_id = job.get("job_id")
+                if not job_id:
+                    continue
+                if state == "claimed":
+                    self.relay.release(job_id, "orphaned claimed job after daemon restart, released for reclaim")
+                    resumed.append((job_id, "released-claimed"))
+                    continue
+                # admitted: find admission message in target session by id
+                admission_id = job.get("admission_id") or deterministic_admission_id(
+                    job_id, job.get("conversation_id") or "", self.cfg.get("current_session_id", ""))
+                try:
+                    routed = self.route(job)
+                    cid, sid = routed["conversation_id"], routed["session_id"]
+                except Exception as e:
+                    self.relay.release(job_id, f"orphaned admitted job: cannot route ({e})")
+                    resumed.append((job_id, "released-unroutable"))
+                    continue
+                admitted_after_ms = 0
+                found = False
+                try:
+                    for m in self.oc.list_messages(sid):
+                        if m.get("id") == admission_id:
+                            admitted_after_ms = int((m.get("time") or {}).get("created", 0))
+                            found = True
+                            break
+                except Exception:
+                    found = False
+                if not found:
+                    self.relay.release(job_id, "orphaned admitted job: admission message not found in session")
+                    resumed.append((job_id, "released-notfound"))
+                    continue
+                env = self.wait_for_result(job, sid, admission_id, admitted_after_ms,
+                                           conversation_id=cid)
+                if env.get("status") == "failed" and str(env.get("exact_error", "")).startswith("timeout"):
+                    self.relay.release(job_id, env["exact_error"])
+                    resumed.append((job_id, "released-timeout"))
+                else:
+                    self.relay.post_result(job_id, env)
+                    resumed.append((job_id, "result-posted"))
+        return resumed
 
     def _session_running(self, sid):
         """True/False from /api/session/active; None when unknown (no such API)."""
@@ -577,6 +648,10 @@ class Daemon:
                 "next_step": "Man To to inspect session"}
 
     def run(self, max_jobs=None):
+        try:
+            self.resume_orphans()
+        except Exception:
+            pass
         done = 0
         releases = {}  # job_id -> consecutive release count this run
         while max_jobs is None or done < max_jobs:

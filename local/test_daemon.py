@@ -7,6 +7,10 @@ import daemon as dm
 class FakeRelay:
     def __init__(self):
         self.calls = []
+        self.jobs_by_state = {}
+
+    def list_jobs(self, state=None, limit=50):
+        return list(self.jobs_by_state.get(state, []))
 
     def ack_admitted(self, j, a): self.calls.append(("admitted", j, a))
     def post_result(self, j, env): self.calls.append(("result", j, env))
@@ -290,6 +294,60 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(env["status"], "done")
         self.assertEqual(env["final_text"], "FINAL verdict")
         self.assertGreaterEqual(oc.polls, 3)
+
+    def test_resume_orphaned_admitted_captures_final(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        adm = "msg_orphanadmission123456"
+        oc.sessions[sid]["msgs"] = [
+            {"id": adm, "type": "synthetic", "time": {"created": 1000}},
+            {"type": "assistant", "id": "m1", "time": {"created": 2000, "completed": 2100},
+             "content": [{"type": "text", "text": "INTERIM"}]},
+            {"type": "assistant", "id": "m2", "time": {"created": 3000, "completed": 3100},
+             "content": [{"type": "text", "text": "FINAL after restart"}]},
+        ]
+        oc.session_active = lambda: {}
+        oc.session_info = lambda s: {"time": {"idle": 5000}}
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.relay.jobs_by_state = {"admitted": [
+            {"job_id": "orphan1", "conversation_id": "conv_x", "session_mode": "current",
+             "folder": ".", "admission_id": adm, "timeout_s": 10}], "claimed": []}
+        resumed = d.resume_orphans()
+        self.assertEqual(resumed, [("orphan1", "result-posted")])
+        results = [c for c in d.relay.calls if c[0] == "result"]
+        self.assertEqual(results[0][2]["final_text"], "FINAL after restart")
+
+    def test_resume_claimed_releases_and_missing_admission_releases(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        oc.session_info = lambda s: {"time": {"idle": 5000}}
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.relay.jobs_by_state = {
+            "admitted": [{"job_id": "orphan2", "conversation_id": "conv_y",
+                          "session_mode": "current", "folder": ".",
+                          "admission_id": "msg_notinsession000000000"}],
+            "claimed": [{"job_id": "orphan3", "conversation_id": "conv_z",
+                         "session_mode": "current", "folder": "."}]}
+        resumed = d.resume_orphans()
+        self.assertIn(("orphan2", "released-notfound"), resumed)
+        self.assertIn(("orphan3", "released-claimed"), resumed)
+        releases = [c[2] for c in d.relay.calls if c[0] == "release"]
+        self.assertTrue(any("not found" in r for r in releases))
+        self.assertTrue(any("orphaned claimed" in r for r in releases))
+
+    def test_timeout_releases_with_exact_error(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        oc.list_messages = lambda s: []
+        oc.session_active = lambda: {}
+        oc.session_info = lambda s: {"time": {"idle": 9999999999}}
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "slow1", "session_mode": "current",
+                             "folder": ".", "timeout_s": 1})
+        self.assertEqual(env["status"], "released")
+        kinds = [c[0] for c in d.relay.calls]
+        self.assertIn("release", kinds)
+        self.assertNotIn("result", kinds)
 
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
