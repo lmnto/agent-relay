@@ -1,0 +1,5 @@
+config.json
+token.txt
+conversations.json
+state/
+__pycache__/

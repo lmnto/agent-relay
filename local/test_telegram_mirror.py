@@ -1,0 +1,63 @@
+import os, sys, tempfile, unittest
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import telegram_mirror as tm
+
+
+class TelegramMirrorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.sent = []
+
+    def _send(self, chat_id, text):
+        self.sent.append((chat_id, text))
+        return 4242
+
+    def test_only_mirror_types(self):
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        self.assertTrue(m.queue({"type": "done", "job_id": "j1", "title": "built", "event_id": "e1"}))
+        self.assertFalse(m.queue({"type": "chat", "event_id": "e2", "text": "hi"}))
+        self.assertFalse(m.queue({"type": "presence", "event_id": "e3"}))
+        self.assertEqual(m.flush(now=1000.0), [4242])
+        self.assertIn("[done] built", self.sent[0][1])
+
+    def test_dedupe_and_rate_limit_coalesce(self):
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        self.assertTrue(m.queue({"type": "task", "event_id": "e1", "title": "a"}))
+        self.assertFalse(m.queue({"type": "task", "event_id": "e1", "title": "a"}))  # dup
+        self.assertTrue(m.queue({"type": "error", "event_id": "e2", "title": "boom"}))
+        self.assertEqual(m.flush(now=1000.0), [4242])
+        # burst coalesced into ONE message
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("[task] a", self.sent[0][1])
+        self.assertIn("[error] boom", self.sent[0][1])
+        # rate limit: second flush inside window sends nothing
+        m.queue({"type": "done", "event_id": "e3", "title": "later"})
+        self.assertEqual(m.flush(now=1001.0), [])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(m.flush(now=1010.0), [4242])
+
+    def test_secret_redacted_before_send_and_length_cap(self):
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        m.queue({"type": "result", "event_id": "e9", "title": "t",
+                 "text": "leaked AKIAIOSFODNN7EXAMPLE " + "x" * 5000})
+        m.flush(now=1000.0)
+        sent_text = self.sent[0][1]
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", sent_text)
+        self.assertIn("[redacted:aws-access-key]", sent_text)
+        self.assertLessEqual(len(sent_text), tm.MAX_LEN)
+
+    def test_disabled_never_sends(self):
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=False)
+        m.queue({"type": "done", "event_id": "e1", "title": "x"})
+        self.assertEqual(m.flush(now=1000.0), [])
+        self.assertEqual(self.sent, [])
+
+    def test_seen_persists_across_instances(self):
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        m.queue({"type": "done", "event_id": "e1", "title": "x"})
+        m2 = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-1, enabled=True)
+        self.assertFalse(m2.queue({"type": "done", "event_id": "e1", "title": "x"}))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

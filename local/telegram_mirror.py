@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Telegram mirror (one-way notification only, Round 4).
+
+Mirrors ONLY: task, result, approval, blocked, done, error.
+Never transport/control: nothing received from Telegram is executed.
+Secret scan (secretscan.redact) runs before every send. Dedupe by event
+id (persisted), rate-limit by coalescing bursts into one message.
+Length cap 1000 chars per message (compact vs Telegram's 4096 limit).
+
+Live sending requires ALL of: enabled flag, token file present, chat id
+configured. The token is read only inside the real sender at send time
+and never logged. Unit tests inject a mock sender; no live send happens
+unless a caller explicitly enables it outside exam prep.
+"""
+import json, os, time, urllib.request
+
+try:
+    import secretscan as secs
+except ImportError:
+    from . import secretscan as secs
+
+MIRROR_TYPES = {"task", "result", "approval", "blocked", "done", "error"}
+MAX_LEN = 1000
+MIN_INTERVAL_S = 5.0
+
+
+def format_event(ev):
+    """One mirrorable event -> compact text, or None if type not mirrored."""
+    etype = str(ev.get("type") or "")
+    if etype not in MIRROR_TYPES:
+        return None
+    title = str(ev.get("title") or ev.get("job_id") or etype)[:120]
+    body = str(ev.get("text") or ev.get("status") or "")[:600]
+    line = f"[{etype}] {title}"
+    if body:
+        line += f" — {body}"
+    line, _kinds = secs.redact(line)
+    return line[:MAX_LEN]
+
+
+def load_chat_id(agent_bus_home):
+    """Chat id from telegram.json (value used only by the sender path)."""
+    p = os.path.join(agent_bus_home, "telegram.json")
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f).get("chat_id")
+    except Exception:
+        return None
+
+
+def telegram_send_factory(token_path):
+    """Real sender: reads token at send time, posts via Bot API. Never logs it."""
+    def send(chat_id, text):
+        with open(token_path, encoding="utf-8") as f:
+            token = f.read().strip()
+        data = json.dumps({"chat_id": chat_id, "text": text,
+                           "disable_web_page_preview": True}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as r:
+            resp = json.loads(r.read().decode("utf-8", "replace"))
+        return (resp.get("result") or {}).get("message_id")
+    return send
+
+
+class TelegramMirror:
+    def __init__(self, state_dir, send_fn=None, chat_id=None, enabled=False,
+                 min_interval_s=MIN_INTERVAL_S):
+        self.send_fn = send_fn
+        self.chat_id = chat_id
+        self.enabled = enabled and send_fn is not None
+        self.min_interval_s = min_interval_s
+        self.state_path = os.path.join(state_dir, "telegram-mirror-seen.json")
+        self.seen = []
+        if os.path.exists(self.state_path):
+            try:
+                with open(self.state_path, encoding="utf-8") as f:
+                    self.seen = json.load(f) or []
+            except Exception:
+                self.seen = []
+        self.buffer = []
+        self._last_sent = 0.0
+
+    def _save(self):
+        os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(self.seen[-500:], f)
+
+    def queue(self, ev):
+        """Queue a mirror event. Returns True if accepted (new, mirrorable)."""
+        text = format_event(ev)
+        if text is None:
+            return False
+        eid = str(ev.get("event_id") or ev.get("job_id") or "")
+        key = eid + ":" + str(ev.get("type") or "")
+        if eid and key in self.seen:
+            return False
+        self.buffer.append(text)
+        if eid:
+            self.seen.append(key)
+            self._save()
+        return True
+
+    def flush(self, now=None):
+        """Send buffered events coalesced into one message, rate-limited.
+
+        Returns list of message_ids sent (0 or 1). No-op when disabled.
+        """
+        if not self.enabled or not self.buffer:
+            return []
+        now = time.time() if now is None else now
+        if now - self._last_sent < self.min_interval_s:
+            return []
+        text = "\n".join(self.buffer)[:MAX_LEN]
+        mid = self.send_fn(self.chat_id, text)
+        self.buffer = []
+        self._last_sent = now
+        return [mid]
