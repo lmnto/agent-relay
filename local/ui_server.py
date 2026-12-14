@@ -131,7 +131,8 @@ def identities_view(cfg):
                      "kind": i.get("kind"), "symbol": i.get("symbol"),
                      "color": (i.get("avatar") or {}).get("color") or i.get("color"),
                      "parent_id": i.get("parent_id"), "presence": i.get("presence"),
-                     "trust": i.get("trust")} for i in rel]
+                     "last_seen": i.get("last_seen"), "harness": i.get("harness"),
+                     "device": i.get("device"), "trust": i.get("trust")} for i in rel]
     except Exception:
         pass
     seeds = idm.seed_identities(cfg.get("current_session_id", ""), cfg.get("general_title", ""))
@@ -141,13 +142,32 @@ def identities_view(cfg):
         out.append({"agent_id": i["agent_id"], "display_name": i["display_name"],
                     "kind": i["kind"], "symbol": i["symbol"], "color": av.get("color"),
                     "parent_id": i.get("parent_id"), "presence": i.get("presence"),
-                    "trust": i.get("trust")})
+                    "last_seen": i.get("last_seen"), "harness": i.get("harness"),
+                    "device": i.get("device"), "trust": i.get("trust")})
+    return out
+
+
+MAX_EVENTS = 80
+MAX_BODY_CHARS = 20000
+
+
+def cap_events(events):
+    """Payload cap: last MAX_EVENTS, each body truncated server-side."""
+    out = []
+    for e in events[-MAX_EVENTS:]:
+        e = dict(e)
+        body = e.get("body") or ""
+        if len(body) > MAX_BODY_CHARS:
+            e["body"] = body[:MAX_BODY_CHARS]
+            e["body_truncated"] = True
+        out.append(e)
     return out
 
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>agent-relay</title>
+<link rel="stylesheet" href="/vendor/katex.min.css">
 <style>
 /* Hallmark · app screen · genre: modern-minimal · shape: app screen · theme: utilitarian · contrast: pass · v2.0.0 */
 :root{--ink:#1a1a1a;--mut:#47514b;--line:#cfd6cc;--bg:#f7f6f1;--surface:#ffffff;--codebg:#101613;--codeink:#e8f0e9;--focus:#2563eb;--font:system-ui,sans-serif;--mono:ui-monospace,Consolas,monospace}
@@ -188,18 +208,46 @@ label{font-size:13px;color:var(--mut);align-self:center}
 <option value="broadcast">Broadcast</option></select>
 <textarea id="text" aria-label="Message" placeholder="Message"></textarea>
 <button type="submit">Send</button><span class="meta" id="pingresult"></span></form></main></div>
+<script src="/vendor/markdown-it.min.js"></script>
+<script src="/vendor/purify.min.js"></script>
+<script src="/vendor/katex.min.js"></script>
 <script>
 "use strict";
 function el(tag, cls, text){var e=document.createElement(tag); if(cls)e.className=cls; if(text!=null)e.textContent=text; return e;}
+var md = (window.markdownit) ? window.markdownit({html:false, linkify:true, breaks:true}) : null;
+var PURIFY_CFG = {ALLOWED_TAGS:["p","br","strong","em","code","pre","a","ul","ol","li","blockquote","h1","h2","h3","h4","table","thead","tbody","tr","th","td","hr"],
+  ALLOWED_ATTR:["href","title"], ADD_ATTR:["target"]};
+function renderPlain(container, src){
+  src.split("\\n").forEach(function(line){ if(line.trim()!=="") container.appendChild(el("p",null,line)); });
+}
 function renderMd(container, src){
-  // textContent only: no HTML injection path. Code fences rendered as pre/code text.
-  var lines=src.split("\\n"), i=0;
-  while(i<lines.length){ var line=lines[i];
-    if(line.indexOf("```")===0){ var buf=[]; i++; while(i<lines.length&&lines[i].indexOf("```")!==0)buf.push(lines[i++]); i++;
-      var pre=el("pre"); pre.appendChild(el("code",null,buf.join("\\n"))); container.appendChild(pre); continue; }
-    if(line.trim()===""){i++;continue;}
-    var p=el("p"); var t=line.replace(/\\*\\*([^*]+)\\*\\*/g,"$1").replace(/`([^`]+)`/g,"$1").replace(/\\$([^$]+)\\$/g,"$1 (math fallback)");
-    p.textContent=t; container.appendChild(p); i++; }
+  // Escape-first pipeline: extract math, markdown escapes raw HTML (html:false),
+  // DOMPurify allowlist-sanitizes, KaTeX renders last into sanitized DOM.
+  // Any library missing/failing -> plain text. Fail closed, never innerHTML raw src.
+  if(!md || !window.DOMPurify){ renderPlain(container, src); return; }
+  var maths = [];
+  var work = src.replace(/\\$\\$([\\s\\S]+?)\\$\\$|\\$([^$\\n]+?)\\$/g, function(m, d, i){
+    maths.push({tex:(d!=null?d:i), display:d!=null}); return "\\u0001MATH"+(maths.length-1)+"\\u0001"; });
+  var clean = window.DOMPurify.sanitize(md.render(work), PURIFY_CFG);
+  container.innerHTML = clean;
+  container.querySelectorAll("a").forEach(function(a){ a.setAttribute("rel","noopener"); a.setAttribute("target","_blank"); });
+  if(window.katex){
+    // Replace ONLY placeholder text nodes (never innerHTML from textContent:
+    // that would un-escape escaped markup). KaTeX HTML goes in via a span 
+    // created for that purpose; surrounding text stays text nodes.
+    var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    var targets = [];
+    while(walker.nextNode()){ if(walker.currentNode.nodeValue.indexOf("\\u0001MATH")>=0) targets.push(walker.currentNode); }
+    targets.forEach(function(node){
+      var frag = document.createDocumentFragment();
+      node.nodeValue.split(/\\u0001MATH(\\d+)\\u0001/).forEach(function(part, i){
+        if(i%2===1){ var mm=maths[Number(part)]; var span=document.createElement("span");
+          try{ span.innerHTML=window.katex.renderToString(mm.tex,{displayMode:mm.display,throwOnError:false}); }
+          catch(e){ span.textContent=part; }
+          frag.appendChild(span); }
+        else if(part){ frag.appendChild(document.createTextNode(part)); } });
+      node.parentNode.replaceChild(frag, node); });
+  }
 }
 async function refresh(){
   var st=await (await fetch("/api/state")).json();
@@ -212,25 +260,51 @@ async function refresh(){
       if(c.folder&&c.folder!==".") d.appendChild(el("div","meta",c.folder));
       tree.appendChild(d); }); });
   var idents=document.getElementById("idents"); idents.textContent="";
+  var byId0={}; st.identities.forEach(function(x){byId0[x.agent_id]=x;});
+  function depthOf(it){ var n=0, cur=it, guard=0; while(cur&&cur.parent_id&&byId0[cur.parent_id]&&guard++<8){ n++; cur=byId0[cur.parent_id]; } return n; }
   st.identities.forEach(function(it){ var d=el("div","person");
+    d.style.paddingLeft=(depthOf(it)*14)+"px";
     var a=el("span","avatar",it.symbol); a.style.background=it.color||"var(--mut)"; d.appendChild(a);
-    var t=el("span","meta",it.display_name); t.title=it.agent_id+" "+(it.presence||""); d.appendChild(t); idents.appendChild(d); });
+    var mid=el("span"); mid.appendChild(el("span","meta",it.display_name));
+    var sub=[]; if(it.presence)sub.push(it.presence); if(it.harness)sub.push(it.harness);
+    if(it.device)sub.push(it.device); if(it.trust)sub.push(it.trust);
+    mid.appendChild(el("div","meta",sub.join(" ")));
+    if(it.last_seen) mid.appendChild(el("div","meta","seen "+it.last_seen));
+    mid.title=it.agent_id; d.appendChild(mid); idents.appendChild(d); });
   var th=document.getElementById("thread"); th.textContent="";
   var byId={}; st.identities.forEach(function(x){byId[x.agent_id]=x;});
-  st.events.forEach(function(ev){ var card=el("div","card");
+  st.events.slice(-60).forEach(function(ev){ var card=el("div","card");
     var it=byId[ev.author_id]; var av=el("span","avatar",it?it.symbol:"?"); av.style.background=it&&it.color?it.color:"var(--mut)";
     var who=el("span","who"); who.appendChild(av);
-    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id)); card.appendChild(who);
+    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id+(it&&it.presence?" "+it.presence:""))); card.appendChild(who);
     var txt=ev.body||ev.final_text||"";
     try{var p=JSON.parse(txt); if(p&&p.final_text) txt=p.final_text;}catch(e){}
-    var body=el("div"); renderMd(body, txt); card.appendChild(body); th.appendChild(card); });
+    var body=el("div");
+    var full=txt, shown=txt.slice(0,6000);
+    renderMd(body, shown); card.appendChild(body);
+    if(full.length>6000){ var b=el("button",null,"Expand"); b.type="button";
+      b.addEventListener("click",function(){ body.textContent=""; renderMd(body, full); b.remove(); });
+      card.appendChild(b); }
+    th.appendChild(card); });
+  return st.events.length+":"+st.source+":"+(st.events[st.events.length-1]||{}).author_id+":"+(st.identities||[]).map(function(i){return i.agent_id+i.presence;}).join(",");
 }
 document.getElementById("compose").addEventListener("submit", async function(e){ e.preventDefault();
   var body={author_id:document.getElementById("picker").value, scope:document.getElementById("scope").value,
             text:document.getElementById("text").value};
   var r=await (await fetch("/api/ping",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
-  document.getElementById("pingresult").textContent=r.ok?r.delivered_via||"sent":(r.error||"failed"); refresh(); });
-refresh(); setInterval(refresh,3000);
+  document.getElementById("pingresult").textContent=r.ok?r.delivered_via||"sent":(r.error||"failed"); pollNow(); });
+var pollTimer=null, idleTier=0, lastSig="";
+var TIERS=[3000,10000,30000,60000];
+function schedule(){ clearTimeout(pollTimer);
+  pollTimer=setTimeout(tick, document.hidden?5000:TIERS[idleTier]); }
+function tick(){ if(document.hidden){ schedule(); return; }
+  refresh().then(function(sig){
+    if(sig&&sig===lastSig){ idleTier=Math.min(idleTier+1,TIERS.length-1); }
+    else { idleTier=0; lastSig=sig||lastSig; }
+    schedule(); }).catch(function(){ idleTier=Math.min(idleTier+1,TIERS.length-1); schedule(); }); }
+function pollNow(){ idleTier=0; clearTimeout(pollTimer); tick(); }
+document.addEventListener("visibilitychange", function(){ if(!document.hidden) pollNow(); });
+tick();
 </script></body></html>"""
 
 
@@ -248,14 +322,38 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _vendor(self, rel):
+        """Serve vendored libs loopback-only. Allowlist by extension + realpath."""
+        import urllib.parse
+        rel = urllib.parse.unquote(rel)
+        if ".." in rel.split("/") or rel.startswith("/"):
+            return self._json({"ok": False, "error": "bad path"}, 404)
+        exts = {".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2"}
+        ext = os.path.splitext(rel)[1].lower()
+        if ext not in exts:
+            return self._json({"ok": False, "error": "not found"}, 404)
+        base = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+        path = os.path.realpath(os.path.join(base, rel))
+        if not path.startswith(base + os.sep) or not os.path.isfile(path):
+            return self._json({"ok": False, "error": "not found"}, 404)
+        data = open(path, "rb").read()
+        self.send_response(200)
+        self.send_header("Content-Type", exts[ext])
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             body = PAGE.encode()
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path.startswith("/vendor/"):
+            self._vendor(self.path[len("/vendor/"):].split("?")[0])
         elif self.path.startswith("/api/state"):
             source, projects, events = collect_state(self.cfg)
-            self._json({"source": source, "projects": projects, "events": events,
+            self._json({"source": source, "projects": projects, "events": cap_events(events),
                         "identities": identities_view(self.cfg)})
         else:
             self._json({"ok": False, "error": "not found"}, 404)

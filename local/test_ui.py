@@ -70,6 +70,50 @@ class UiServerTests(unittest.TestCase):
         self.assertEqual(resp["author_id"], "human:manto")
         self.assertEqual(resp["scope"], "broadcast")
 
+    def test_vendor_served_locally_and_traversal_rejected(self):
+        for path, ctype in [("/vendor/markdown-it.min.js", "javascript"),
+                            ("/vendor/purify.min.js", "javascript"),
+                            ("/vendor/katex.min.js", "javascript"),
+                            ("/vendor/katex.min.css", "css")]:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn(ctype, r.headers.get_content_type() + r.headers.get("Content-Type", ""))
+                self.assertGreater(len(r.read()), 1000)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/vendor/fonts/", timeout=10):
+                self.fail("directory listing must not be served")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 404)
+        for bad in ["/vendor/../config.json", "/vendor/%2e%2e/config.json",
+                    "/vendor/README.md"]:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{bad}", timeout=10) as r:
+                    self.assertNotIn("relay_base_url", r.read().decode("utf-8", "replace"))
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 404)
+
+    def test_render_pipeline_escape_first_and_adaptive_poll(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as r:
+            html = r.read().decode()
+        self.assertIn("/vendor/markdown-it.min.js", html)
+        self.assertIn("/vendor/purify.min.js", html)
+        self.assertIn("/vendor/katex.min.js", html)
+        self.assertIn("/vendor/katex.min.css", html)
+        self.assertIn("html:false", html)
+        self.assertIn("DOMPurify.sanitize", html)
+        self.assertIn("katex.renderToString", html)
+        self.assertIn("visibilitychange", html)
+        self.assertIn("TIERS=[3000,10000,30000,60000]", html)
+        self.assertIn('setAttribute("rel","noopener")', html)
+
+    def test_cap_events_limits(self):
+        evs = [{"body": "y", "author_id": "a"}] * 100
+        evs.append({"body": "x" * 25000, "author_id": "a"})
+        capped = ui.cap_events(evs)
+        self.assertLessEqual(len(capped), ui.MAX_EVENTS)
+        self.assertLessEqual(len(capped[-1]["body"]), ui.MAX_BODY_CHARS)
+        self.assertTrue(any(e.get("body_truncated") for e in capped))
+
     def test_contrast_main_text_pairs(self):
         self.assertGreaterEqual(contrast("#1a1a1a", "#ffffff"), 4.5)
         self.assertGreaterEqual(contrast("#47514b", "#ffffff"), 4.5)
