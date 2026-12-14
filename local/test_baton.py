@@ -31,7 +31,8 @@ class BatonTests(unittest.TestCase):
         self.assertEqual(baton.validate(p, seen_ids={p["packet_id"]}, now=1001.0)[0], "duplicate")
 
     def test_summary_secret_and_blob_rejected(self):
-        p = sample(summary="x" * 501, now=1000.0)
+        p = sample(now=1000.0)
+        p["summary"] = "x" * 501  # bypass make_packet truncation: validate must catch
         self.assertEqual(baton.validate(p, now=1001.0)[0], "invalid")
         p = sample(summary="key AKIAIOSFODNN7EXAMPLE inside", now=1000.0)
         st, errs = baton.validate(p, now=1001.0)
