@@ -1,0 +1,17 @@
+[Unit]
+Description=Perihel agent read-only standby (vm:perihel:opencode)
+After=network-online.target agent-relay.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muse
+WorkingDirectory=/opt/agent-relay/vm-agent
+ExecStart=/usr/bin/python3 /opt/agent-relay/vm-agent/perihel_agent.py run
+Restart=on-failure
+RestartSec=10
+MemoryMax=128M
+Environment=LIGHTPANDA_DISABLE_TELEMETRY=true
+
+[Install]
+WantedBy=multi-user.target
