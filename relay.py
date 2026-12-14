@@ -28,7 +28,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = 2
+VERSION = 3
+DEFAULT_PROJECT_ID = "agent-bus"
+PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+EVENT_KINDS = {"ping", "broadcast", "message", "prompt", "output", "tool",
+               "status", "next_step", "approval", "error", "presence", "note"}
+EVENT_VISIBILITIES = {"project", "conversation", "private", "public"}
+MAX_EVENT_BODY = 16 * 1024
 LEASE_SECONDS = 120
 HEARTBEAT_FRESH_SECONDS = 90
 EXPIRY_DAYS = 7
@@ -81,6 +87,25 @@ def sha(text):
 
 def deterministic_admission_id(job_id):
     return "adm_" + sha("agent-relay:" + job_id)[:24]
+
+
+def validate_project_id(project_id):
+    if project_id is None or (isinstance(project_id, str)
+                              and not project_id.strip()):
+        return DEFAULT_PROJECT_ID
+    pid = str(project_id).strip()
+    if not PROJECT_ID_RE.fullmatch(pid):
+        raise ValueError(
+            "project_id must match ^[a-z0-9][a-z0-9_-]{0,63}$: " + pid)
+    return pid
+
+
+def clamp_limit(value, default=50, maximum=500):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer")
+    return max(1, min(n, maximum))
 
 
 def validate_folder(folder):
@@ -185,12 +210,37 @@ class Relay:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT UNIQUE NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT 'agent-bus',
+                    conversation_id TEXT,
+                    job_id TEXT,
+                    author_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    body TEXT NOT NULL DEFAULT '',
+                    visibility TEXT NOT NULL DEFAULT 'project',
+                    mentions TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_project_seq
+                    ON events (project_id, seq);
+                CREATE INDEX IF NOT EXISTS idx_events_conversation_seq
+                    ON events (conversation_id, seq);
                 INSERT OR IGNORE INTO daemon (id) VALUES (1);
                 """
             )
+            # Backward compatible migrations: v1 -> author_id, v2 -> project_id.
+            # Existing rows keep every field; project_id defaults to agent-bus.
             cols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
             if "author_id" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN author_id TEXT NOT NULL DEFAULT 'muse:cloud'")
+            if "project_id" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN project_id TEXT NOT NULL DEFAULT 'agent-bus'")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_seq "
+                      "ON jobs (project_id, seq)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_conversation_seq "
+                      "ON jobs (conversation_id, seq)")
             t = now()
             for seed in SEED_IDENTITIES:
                 c.execute(
@@ -309,6 +359,7 @@ class Relay:
         if not conversation_id:
             conversation_id = "conv_" + secrets.token_hex(8)
         folder = validate_folder(spec.get("folder"))
+        project_id = validate_project_id(spec.get("project_id"))
         author_id = spec.get("author_id") or "muse:cloud"
         self.require_identity(author_id)
         approval_required = bool(spec.get("approval_required"))
@@ -324,13 +375,13 @@ class Relay:
         expiry_days = float(spec.get("expiry_days") or EXPIRY_DAYS)
         with self.lock, self._conn() as c:
             c.execute(
-                """INSERT INTO jobs (job_id, conversation_id, folder, create_folder,
+                """INSERT INTO jobs (job_id, project_id, conversation_id, folder, create_folder,
                    session_mode, type, title, instruction, allow_write, allow_network,
                    approval_required, approval_status, limits_json, origin, author_id, state,
                    max_attempts, created_at, expires_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?,?)""",
                 (
-                    job_id, conversation_id, folder, int(bool(spec.get("create_folder"))),
+                    job_id, project_id, conversation_id, folder, int(bool(spec.get("create_folder"))),
                     session_mode, jtype, title, instruction,
                     int(bool(spec.get("allow_write"))), int(bool(spec.get("allow_network"))),
                     int(approval_required),
@@ -352,6 +403,9 @@ class Relay:
         raw_result = job.pop("result_json")
         job["result"] = json.loads(raw_result) if raw_result else None
         job.setdefault("author_id", "muse:cloud")
+        job["project_id"] = job.get("project_id") or DEFAULT_PROJECT_ID
+        # status is a read alias of state for UI clients; state stays canonical.
+        job["status"] = job["state"]
         job["author"] = self.get_identity(job["author_id"])
         job["local_root"] = LOCAL_ROOT
         job["suggested_admission_id"] = deterministic_admission_id(job["job_id"])
@@ -365,17 +419,193 @@ class Relay:
             row = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         return self._row_to_job(row) if row else None
 
-    def list_jobs(self, state=None, limit=50):
+    def list_jobs(self, state=None, limit=50, project_id=None,
+                  conversation_id=None):
+        """Recent jobs first. Each job carries project_id, conversation_id,
+        state plus status alias, instruction, author/author_id, and result
+        (with its own author/author_id) when reported."""
+        self.sweep()
+        if state and state not in STATES:
+            raise ValueError(f"state must be one of {sorted(STATES)}")
+        where, params = [], []
+        if state:
+            where.append("state=?")
+            params.append(state)
+        if project_id:
+            where.append("project_id=?")
+            params.append(validate_project_id(project_id))
+        if conversation_id:
+            where.append("conversation_id=?")
+            params.append(str(conversation_id))
+        sql = "SELECT * FROM jobs"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        params.append(clamp_limit(limit, default=50, maximum=200))
+        with self._conn() as c:
+            rows = c.execute(sql, params).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def list_projects(self):
+        """Projects are derived, no projects table: union of project_id over
+        jobs and events, always including the default agent-bus project."""
         self.sweep()
         with self._conn() as c:
-            if state:
-                rows = c.execute(
-                    "SELECT * FROM jobs WHERE state=? ORDER BY seq DESC LIMIT ?",
-                    (state, limit)).fetchall()
-            else:
-                rows = c.execute(
-                    "SELECT * FROM jobs ORDER BY seq DESC LIMIT ?", (limit,)).fetchall()
-        return [self._row_to_job(r) for r in rows]
+            job_rows = c.execute(
+                """SELECT project_id, state, conversation_id, job_id, title,
+                          created_at, updated_at FROM jobs ORDER BY seq""").fetchall()
+            event_rows = c.execute(
+                """SELECT project_id, COUNT(*) n, MAX(created_at) last_at
+                   FROM events GROUP BY project_id""").fetchall()
+        projects = {}
+
+        def blank(pid):
+            return {"project_id": pid, "job_count": 0, "event_count": 0,
+                    "conversation_count": 0, "conversations": [],
+                    "states": {}, "pending": 0, "active": 0, "done": 0,
+                    "latest_job_id": None, "latest_job_title": None,
+                    "last_activity_at": None, "_last_epoch": None}
+
+        projects[DEFAULT_PROJECT_ID] = blank(DEFAULT_PROJECT_ID)
+        for r in job_rows:
+            pid = r["project_id"] or DEFAULT_PROJECT_ID
+            p = projects.setdefault(pid, blank(pid))
+            p["job_count"] += 1
+            p["states"][r["state"]] = p["states"].get(r["state"], 0) + 1
+            if r["conversation_id"] not in p["conversations"]:
+                p["conversations"].append(r["conversation_id"])
+            p["latest_job_id"] = r["job_id"]
+            p["latest_job_title"] = r["title"]
+            last = max(r["created_at"] or 0, r["updated_at"] or 0)
+            if p["_last_epoch"] is None or last > p["_last_epoch"]:
+                p["_last_epoch"] = last
+        for r in event_rows:
+            pid = r["project_id"] or DEFAULT_PROJECT_ID
+            p = projects.setdefault(pid, blank(pid))
+            p["event_count"] = r["n"]
+            if r["last_at"] and (p["_last_epoch"] is None
+                                 or r["last_at"] > p["_last_epoch"]):
+                p["_last_epoch"] = r["last_at"]
+        out = []
+        for pid in sorted(projects):
+            p = projects[pid]
+            p["conversation_count"] = len(p["conversations"])
+            p["pending"] = p["states"].get("pending", 0)
+            p["active"] = sum(p["states"].get(s, 0) for s in
+                              ("claimed", "admitted", "working"))
+            p["done"] = p["states"].get("done", 0)
+            p["last_activity_at"] = iso(p.pop("_last_epoch"))
+            out.append(p)
+        return out
+
+    # ---------- events: ping, broadcast, status timeline ----------
+    def _row_to_event(self, row):
+        ev = dict(row)
+        try:
+            ev["mentions"] = json.loads(ev.get("mentions") or "[]")
+        except (ValueError, TypeError):
+            ev["mentions"] = []
+        ev["author"] = self.get_identity(ev["author_id"])
+        ev["created_at"] = iso(ev["created_at"])
+        return ev
+
+    def create_event(self, spec, author_prefixes=None,
+                     default_author="muse:cloud"):
+        """author_prefixes restricts who the calling channel may speak as:
+        daemon channel passes ('local:',), relayctl passes ('muse:', 'vm:').
+        Author is stamped by channel rules, never free-asserted."""
+        kind = str(spec.get("kind") or "").strip()
+        if kind not in EVENT_KINDS:
+            raise ValueError(f"kind must be one of {sorted(EVENT_KINDS)}")
+        body = spec.get("body") or ""
+        if not isinstance(body, str):
+            raise ValueError("body must be a string")
+        if len(body) > MAX_EVENT_BODY:
+            raise ValueError("body too large, keep relay payloads small "
+                             "and use an artifact link")
+        if kind in ("ping", "broadcast", "message") and not body.strip():
+            raise ValueError(f"body required for kind {kind}")
+        visibility = spec.get("visibility") or "project"
+        if visibility not in EVENT_VISIBILITIES:
+            raise ValueError(
+                f"visibility must be one of {sorted(EVENT_VISIBILITIES)}")
+        author_id = spec.get("author_id") or default_author
+        if author_prefixes and not str(author_id).startswith(author_prefixes):
+            raise PermissionError(
+                f"this channel may only author as {author_prefixes}, "
+                f"not {author_id}")
+        self.require_identity(author_id)
+        mentions = spec.get("mentions") or []
+        if isinstance(mentions, str):
+            mentions = [m.strip() for m in mentions.split(",") if m.strip()]
+        if not isinstance(mentions, list) or \
+                not all(isinstance(m, str) for m in mentions):
+            raise ValueError("mentions must be a list of agent_id strings")
+        mentions = list(dict.fromkeys(mentions))
+        for m in mentions:
+            self.require_identity(m)
+        if kind == "ping" and not mentions:
+            raise ValueError("ping requires at least one mention")
+        project_id = validate_project_id(spec.get("project_id")) \
+            if spec.get("project_id") else None
+        conversation_id = spec.get("conversation_id") or None
+        job_id = spec.get("job_id") or None
+        if job_id:
+            job = self.get_job(job_id)
+            if not job:
+                raise ValueError(f"unknown job_id: {job_id}")
+            if project_id and project_id != job["project_id"]:
+                raise ValueError("project_id does not match job project_id")
+            if conversation_id and conversation_id != job["conversation_id"]:
+                raise ValueError(
+                    "conversation_id does not match job conversation_id")
+            project_id = job["project_id"]
+            conversation_id = job["conversation_id"]
+        project_id = project_id or DEFAULT_PROJECT_ID
+        event_id = "evt_" + secrets.token_hex(8)
+        t = now()
+        with self.lock, self._conn() as c:
+            cur = c.execute(
+                """INSERT INTO events (event_id, project_id, conversation_id,
+                   job_id, author_id, kind, body, visibility, mentions,
+                   created_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (event_id, project_id, conversation_id, job_id, author_id,
+                 kind, body, visibility, json.dumps(mentions), t))
+            seq = cur.lastrowid
+            row = c.execute("SELECT * FROM events WHERE seq=?",
+                            (seq,)).fetchone()
+        return self._row_to_event(row)
+
+    def list_events(self, since=0, limit=100, project_id=None,
+                    conversation_id=None, kind=None):
+        """Events after seq `since` (exclusive), oldest first, so a client
+        polls incrementally and stores next_since. Small payloads only."""
+        try:
+            since = int(since or 0)
+        except (TypeError, ValueError):
+            raise ValueError("since must be an integer seq")
+        if since < 0:
+            raise ValueError("since must be >= 0")
+        if kind and kind not in EVENT_KINDS:
+            raise ValueError(f"kind must be one of {sorted(EVENT_KINDS)}")
+        where, params = ["seq>?"], [since]
+        if project_id:
+            where.append("project_id=?")
+            params.append(validate_project_id(project_id))
+        if conversation_id:
+            where.append("conversation_id=?")
+            params.append(str(conversation_id))
+        if kind:
+            where.append("kind=?")
+            params.append(kind)
+        sql = ("SELECT * FROM events WHERE " + " AND ".join(where)
+               + " ORDER BY seq ASC LIMIT ?")
+        params.append(clamp_limit(limit, default=100, maximum=500))
+        with self._conn() as c:
+            rows = c.execute(sql, params).fetchall()
+        events = [self._row_to_event(r) for r in rows]
+        return {"events": events, "count": len(events),
+                "next_since": events[-1]["seq"] if events else since}
 
     def sweep(self):
         """Expiry and lease recovery. Pending past expiry -> dead.
@@ -652,6 +882,7 @@ class Relay:
             "author_id": author_id,
             "author": author,
             "job_id": job_id,
+            "project_id": job.get("project_id") or DEFAULT_PROJECT_ID,
             "conversation_id": job["conversation_id"],
             "folder": job["folder"],
             "session_id": spec.get("session_id"),
@@ -721,24 +952,47 @@ def make_handler(relay):
             return relay.check_daemon_token(token)
 
         def do_GET(self):
-            path = urlparse(self.path).path.rstrip("/") or "/"
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            q = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             try:
                 if path == "/relay/health":
                     return self._send(200, {"ok": True, "service": "agent-relay",
                                             "version": VERSION})
+                if path in ("/relay/identities", "/relay/jobs",
+                            "/relay/projects", "/relay/events") or \
+                        re.fullmatch(r"/relay/jobs/([^/]+)", path):
+                    if not self._daemon_auth():
+                        return self._send(401, {"error": "daemon token rejected"})
+                else:
+                    return self._send(404, {"error": "not found"})
                 if path == "/relay/identities":
-                    if not self._daemon_auth():
-                        return self._send(401, {"error": "daemon token rejected"})
                     return self._send(200, {"identities": relay.list_identities()})
+                if path == "/relay/jobs":
+                    jobs = relay.list_jobs(
+                        state=q.get("state") or q.get("status"),
+                        limit=q.get("limit") or 50,
+                        project_id=q.get("project_id"),
+                        conversation_id=q.get("conversation_id"))
+                    return self._send(200, {"jobs": jobs, "count": len(jobs)})
+                if path == "/relay/projects":
+                    projects = relay.list_projects()
+                    return self._send(200, {"projects": projects,
+                                            "count": len(projects)})
+                if path == "/relay/events":
+                    return self._send(200, relay.list_events(
+                        since=q.get("since") or q.get("since_seq") or 0,
+                        limit=q.get("limit") or 100,
+                        project_id=q.get("project_id"),
+                        conversation_id=q.get("conversation_id"),
+                        kind=q.get("kind")))
                 m = re.fullmatch(r"/relay/jobs/([^/]+)", path)
-                if m:
-                    if not self._daemon_auth():
-                        return self._send(401, {"error": "daemon token rejected"})
-                    job = relay.get_job(m.group(1))
-                    if not job:
-                        return self._send(404, {"error": "job not found"})
-                    return self._send(200, job)
-                return self._send(404, {"error": "not found"})
+                job = relay.get_job(m.group(1))
+                if not job:
+                    return self._send(404, {"error": "job not found"})
+                return self._send(200, job)
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
             except Exception as e:
                 return self._send(500, {"error": str(e)})
 
@@ -762,6 +1016,12 @@ def make_handler(relay):
                     if job:
                         return self._send(200, {"job": job})
                     return self._send(200, {"job": None, "reason": why})
+                if path == "/relay/events":
+                    # Daemon channel speaks only as local:* identities.
+                    event = relay.create_event(
+                        spec, author_prefixes=("local:",),
+                        default_author="local:opencode:general")
+                    return self._send(201, event)
                 m = re.fullmatch(r"/relay/jobs/([^/]+)/(admitted|release|result)", path)
                 if m:
                     job_id, action = m.group(1), m.group(2)
@@ -775,6 +1035,8 @@ def make_handler(relay):
                         return self._send(404, {"error": "job not found"})
                     return self._send(200, job)
                 return self._send(404, {"error": "not found"})
+            except PermissionError as e:
+                return self._send(403, {"error": str(e)})
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             except Exception as e:
@@ -808,10 +1070,35 @@ def relayctl(argv):
     c.add_argument("--allow-network", action="store_true")
     c.add_argument("--approval-required", action="store_true")
     c.add_argument("--author-id", default="muse:cloud")
+    c.add_argument("--project-id", default=DEFAULT_PROJECT_ID)
 
     ls = sub.add_parser("list")
     ls.add_argument("--state")
     ls.add_argument("--limit", type=int, default=20)
+    ls.add_argument("--project-id")
+    ls.add_argument("--conversation-id")
+
+    sub.add_parser("projects")
+
+    ev = sub.add_parser("event")
+    ev_sub = ev.add_subparsers(dest="event_cmd", required=True)
+    ec = ev_sub.add_parser("create")
+    ec.add_argument("--kind", default="broadcast", choices=sorted(EVENT_KINDS))
+    ec.add_argument("--body", required=True)
+    ec.add_argument("--project-id", default=DEFAULT_PROJECT_ID)
+    ec.add_argument("--conversation-id")
+    ec.add_argument("--job-id")
+    ec.add_argument("--visibility", default="project",
+                    choices=sorted(EVENT_VISIBILITIES))
+    ec.add_argument("--mentions", default="",
+                    help="comma separated agent_ids, required for ping")
+    ec.add_argument("--author-id", default="muse:cloud")
+    el = ev_sub.add_parser("list")
+    el.add_argument("--since", type=int, default=0)
+    el.add_argument("--limit", type=int, default=100)
+    el.add_argument("--project-id")
+    el.add_argument("--conversation-id")
+    el.add_argument("--kind", choices=sorted(EVENT_KINDS))
 
     g = sub.add_parser("get")
     g.add_argument("job_id")
@@ -839,9 +1126,28 @@ def relayctl(argv):
             "allow_network": args.allow_network,
             "approval_required": args.approval_required,
             "author_id": args.author_id,
+            "project_id": args.project_id,
         })
     elif args.cmd == "list":
-        out = relay.list_jobs(args.state, args.limit)
+        out = relay.list_jobs(args.state, args.limit,
+                              project_id=args.project_id,
+                              conversation_id=args.conversation_id)
+    elif args.cmd == "projects":
+        out = relay.list_projects()
+    elif args.cmd == "event" and args.event_cmd == "create":
+        # Muse side over SSH speaks only as muse:* (or vm:perihel).
+        out = relay.create_event({
+            "kind": args.kind, "body": args.body,
+            "project_id": args.project_id,
+            "conversation_id": args.conversation_id, "job_id": args.job_id,
+            "visibility": args.visibility, "mentions": args.mentions,
+            "author_id": args.author_id,
+        }, author_prefixes=("muse:", "vm:"), default_author="muse:cloud")
+    elif args.cmd == "event" and args.event_cmd == "list":
+        out = relay.list_events(since=args.since, limit=args.limit,
+                                project_id=args.project_id,
+                                conversation_id=args.conversation_id,
+                                kind=args.kind)
     elif args.cmd == "get":
         out = relay.get_job(args.job_id)
     elif args.cmd == "pair-code":
