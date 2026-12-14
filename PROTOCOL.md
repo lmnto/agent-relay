@@ -79,7 +79,8 @@ Returns `{"job": {...}}` or `{"job": null, "reason": "empty"|"heartbeat_stale"}`
 Server holds the request up to 25 seconds and wakes within about half a
 second of a new job arriving. Loop claim calls back to back.
 
-Job envelope fields: `job_id`, `conversation_id`, `folder`, `create_folder`,
+Job envelope fields: `job_id`, `project_id` (default `agent-bus`),
+`conversation_id`, `folder`, `create_folder`,
 `session_mode` (`new|reuse|current`), `type` (allowlist: `task`,
 `summarise_file`, `code_change`, `build_test`, `local_check`, `question`),
 `title`, `instruction`, `allow_write`, `allow_network`, `approval_required`,
@@ -209,3 +210,145 @@ registered by heartbeat, unknown authors are rejected. Routing is unchanged:
 `conversation_id` identifier, general chat intake, correct chat or new chat.
 
 Design background: `docs/multiagent-identity-rendering.md`.
+
+## Relay v3: projects, job list, events
+
+Backward compatible. Existing jobs, pairing, claim, heartbeat, admitted,
+release, and result flows are unchanged. On upgrade, `jobs.project_id` is
+added with default `agent-bus` so every existing job lands in that project,
+and an `events` table is created. Health reports `"version": 3`.
+
+Hierarchy: project -> conversations -> agents and subagents -> events.
+A project is a label on jobs and events, derived by counting, there is no
+projects table to create first. `project_id` must match
+`^[a-z0-9][a-z0-9_-]{0,63}$`.
+
+Muse side, on the VM:
+
+```text
+relayctl create --title "..." --instruction "..." --project-id agent-bus ...
+relayctl list --project-id agent-bus --limit 20
+relayctl projects
+relayctl event create --kind ping --body "..." --mentions local:opencode:general
+relayctl event create --kind broadcast --body "..." --project-id agent-bus
+relayctl event list --since 0 --limit 100
+```
+
+`--project-id` on create defaults to `agent-bus`. Omitting it keeps old
+behaviour exactly.
+
+### GET /relay/jobs, daemon auth
+
+```http
+GET /relay/jobs?limit=50&project_id=agent-bus&conversation_id=conv_...&status=done
+Authorization: Bearer <daemon token>
+```
+
+Recent jobs first, `limit` default 50, max 200. Filters are optional and
+combine: `project_id`, `conversation_id`, `state` (or its alias `status`).
+Returns `{"jobs": [...], "count": n}`. Each job is the full job envelope:
+`seq`, `job_id`, `project_id`, `conversation_id`, `folder`, `session_mode`,
+`type`, `title`, `instruction` (the Muse input), `state` plus `status`
+alias, `author_id` and `author` snapshot, `exact_error`, timestamps, and
+`result` when reported. The result envelope carries `project_id`,
+`conversation_id`, `folder`, `session_id`, `status`, `final_text` (the
+local output), `files_changed`, `tests_run`, `exact_error`,
+`artifact_links`, `next_step`, `author_id`, and `author` snapshot.
+No auth or a wrong token gets 401. An unknown `status` gets 400.
+
+### GET /relay/projects, daemon auth
+
+```http
+GET /relay/projects
+Authorization: Bearer <daemon token>
+```
+
+Returns `{"projects": [...], "count": n}`, derived from jobs and events,
+always including `agent-bus` even when empty. Each project:
+`project_id`, `job_count`, `event_count`, `conversation_count`,
+`conversations` (conversation ids seen in that project), `states`
+(count per job state), `pending`, `active` (claimed, admitted, working),
+`done`, `latest_job_id`, `latest_job_title`, `last_activity_at`.
+
+### Events: ping, broadcast, timeline
+
+Events table columns: `seq`, `event_id`, `project_id`, `conversation_id`,
+`job_id`, `author_id`, `kind`, `body`, `visibility`, `mentions`,
+`created_at`. `seq` is the polling cursor. `mentions` is stored as JSON
+and returned as a list of agent ids.
+
+Kinds: `ping`, `broadcast`, `message`, `prompt`, `output`, `tool`,
+`status`, `next_step`, `approval`, `error`, `presence`, `note`.
+Visibility: `project` (default), `conversation`, `private`, `public`.
+Body is capped at 16 KB. A `ping` requires a body and at least one
+mention, and every mention must be a registered identity. Giving a
+`job_id` inherits that job's `project_id` and `conversation_id`, and a
+mismatched project or conversation is rejected. Events are explicit only:
+creating or finishing a job does not write an event, the job list already
+carries prompt, output, status, and next step.
+
+Daemon posts its own events, for example a local ping back to Muse or a
+status note from a conversation:
+
+```http
+POST /relay/events
+Authorization: Bearer <daemon token>
+{"kind": "ping", "body": "your turn", "project_id": "agent-bus",
+ "conversation_id": "conv_...", "author_id": "local:opencode:conv_...",
+ "mentions": ["muse:cloud"], "visibility": "project"}
+```
+
+Returns 201 with the stored event, including `seq`, `event_id`, `author`
+snapshot, and `created_at`. Author rules are stamped by channel: the
+daemon channel may only author as `local:*` (default
+`local:opencode:general`), so `muse:*`, `human:*`, and `vm:*` authors get
+403, and an unregistered local author gets 400. Muse side `relayctl
+event create` may only author as `muse:*` or `vm:*`, default `muse:cloud`,
+so Muse ping and broadcast can never be spoofed as local or human, and
+the daemon can never spoof Muse or Man To.
+
+Poll new events incrementally, never refetch the whole timeline:
+
+```http
+GET /relay/events?since=41&limit=100&project_id=agent-bus
+Authorization: Bearer <daemon token>
+```
+
+`since` is exclusive, `since_seq` is accepted as an alias, `limit`
+defaults to 100 and caps at 500. Optional filters: `project_id`,
+`conversation_id`, `kind`. Returns oldest first:
+`{"events": [...], "count": n, "next_since": <last seq, or since if none>}`.
+Store `next_since` and pass it as the next `since`. Each event carries
+`seq`, `event_id`, `project_id`, `conversation_id`, `job_id`, `author_id`,
+`author` snapshot, `kind`, `body`, `visibility`, `mentions`, `created_at`.
+
+## Free tier audit
+
+Relay v3 adds no cloud resource and no paid service. It runs on the
+existing Perihel VM with SQLite on the existing disk.
+
+- GCP: Perihel is an e2-micro in us-west1, inside the Always Free limits
+  (one e2-micro in an eligible US region, 30 GB standard persistent disk).
+  The trap is egress: Always Free covers only 1 GB of outbound data
+  transfer per month to North America destinations, and egress beyond the
+  free allowance is billed, with a card on file on the billing account.
+  Relay payloads stay small by design: request bodies cap at 256 KB,
+  instructions at 64 KB, event bodies at 16 KB, job lists at 200, event
+  pages at 500 with incremental `since` polling. Heartbeat, claim long
+  poll, jobs, projects, and events are small JSON, estimated at tens of
+  MB per month at current use, well inside 1 GB. Never send large files,
+  screenshots, or transcripts through the relay; send an artifact link.
+  A Cloudflare Tunnel in front of the VM would not remove VM egress, the
+  bytes still leave GCP. Do not add a second VM, a paid disk, a load
+  balancer, or any non Always Free SKU.
+- Cloudflare, if a public page is added later: free plan only. Workers
+  free is 100,000 requests per day with tight CPU limits, Pages static
+  hosting is free, D1 and Durable Objects have free quotas that a small
+  project view fits, and Tunnel is free. Never enable Workers Paid or any
+  paid add-on. Localhost UI first needs none of this and costs nothing.
+- GitHub free plan public repo, sslip.io DNS, Let's Encrypt certificates,
+  Caddy, and SQLite are all free. Telegram mirroring stays a mirror only,
+  the relay is the durable transport.
+- Quota guard: poll incrementally with `since`, keep list limits small,
+  and fail closed rather than upgrading anything when a free limit is
+  near. No paid tier, no card link, no trial that converts to paid.
