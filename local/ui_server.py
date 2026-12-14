@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import daemon as dm
 import identities as idm
+import tasks as tsk
 from bus_relay_bridge import parse_bus_history
 
 LOCAL_EVENTS = []  # in-memory pings when bus unavailable
@@ -168,7 +169,8 @@ def identities_view(cfg):
                      "color": (i.get("avatar") or {}).get("color") or i.get("color"),
                      "parent_id": i.get("parent_id"), "presence": i.get("presence"),
                      "last_seen": i.get("last_seen"), "harness": i.get("harness"),
-                     "device": i.get("device"), "trust": i.get("trust")} for i in rel]
+                     "device": i.get("device"), "capabilities": i.get("capabilities"),
+                     "trust": i.get("trust")} for i in rel]
     except Exception:
         pass
     seeds = idm.seed_identities(cfg.get("current_session_id", ""), cfg.get("general_title", ""))
@@ -179,8 +181,39 @@ def identities_view(cfg):
                     "kind": i["kind"], "symbol": i["symbol"], "color": av.get("color"),
                     "parent_id": i.get("parent_id"), "presence": i.get("presence"),
                     "last_seen": i.get("last_seen"), "harness": i.get("harness"),
-                    "device": i.get("device"), "trust": i.get("trust")})
+                    "device": i.get("device"), "capabilities": i.get("capabilities"),
+                    "trust": i.get("trust")})
     return out
+
+
+def capability_cards(cfg):
+    """Machine-readable capability cards (loopback JSON + sidebar source)."""
+    folders = sorted({e.get("folder_rel", ".")
+                      for e in dm.ConversationMap(cfg["state_dir"]).data.values()})
+    cards = []
+    for i in identities_view(cfg):
+        cards.append({
+            "agent_id": i["agent_id"], "display_name": i["display_name"],
+            "harness": i.get("harness"), "device": i.get("device"),
+            "capabilities": i.get("capabilities") or [],
+            "presence": i.get("presence"), "last_seen": i.get("last_seen"),
+            "trust": i.get("trust"), "folder_scopes": folders or ["."],
+            "parent_id": i.get("parent_id"),
+        })
+    return cards
+
+
+def tasks_summary(cfg):
+    store = tsk.TaskStore(cfg["state_dir"]).data
+    subs = store.get("subtasks", {})
+    tree = []
+    for s in subs.values():
+        tree.append({"id": s["id"], "parent_id": s.get("parent_id"),
+                     "title": s.get("title"), "status": s.get("status"),
+                     "job_id": s.get("job_id")})
+    return {"subtasks": tree, "approvals": list(store.get("approvals", {}).values()),
+            "assignments": store.get("assignments", [])[-10:],
+            "bid_notices": store.get("bid_notices", [])[-10:]}
 
 
 MAX_EVENTS = 80
@@ -235,7 +268,7 @@ label{font-size:13px;color:var(--mut);align-self:center}
 </style></head><body>
 <div class="wrap">
 <aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Conversations</h2><div id="tree"></div>
-<h2>Identities</h2><div id="idents"></div></aside>
+<h2>Identities</h2><div id="idents"></div><h2>Tasks</h2><div id="tasks"></div></aside>
 <main><h1 id="ptitle">agent-bus</h1><div id="thread"></div>
 <form id="compose"><label for="picker">From</label>
 <select id="picker"><option value="human:manto" selected>Man To</option>
@@ -307,6 +340,15 @@ async function refresh(){
     mid.appendChild(el("div","meta",sub.join(" ")));
     if(it.last_seen) mid.appendChild(el("div","meta","seen "+it.last_seen));
     mid.title=it.agent_id; d.appendChild(mid); idents.appendChild(d); });
+  var tasksEl=document.getElementById("tasks"); tasksEl.textContent="";
+  var tk=st.tasks||{subtasks:[],approvals:[]};
+  (tk.subtasks||[]).forEach(function(s){
+    var d=el("div","conv"); d.appendChild(el("b",null,s.title||s.id));
+    d.appendChild(el("div","meta",s.id+" "+s.status+(s.parent_id?" parent "+s.parent_id:"")));
+    tasksEl.appendChild(d); });
+  (tk.approvals||[]).forEach(function(a){
+    var d=el("div","conv"); d.appendChild(el("b",null,a.job_id));
+    d.appendChild(el("div","meta",a.state+" "+(a.decided_by||""))); tasksEl.appendChild(d); });
   var th=document.getElementById("thread"); th.textContent="";
   var byId={}; st.identities.forEach(function(x){byId[x.agent_id]=x;});
   st.events.slice(-60).forEach(function(ev){ var card=el("div","card");
@@ -391,18 +433,65 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/state"):
             source, projects, events = collect_state(self.cfg)
             self._json({"source": source, "projects": projects, "events": cap_events(events),
-                        "identities": identities_view(self.cfg)})
+                        "identities": identities_view(self.cfg),
+                        "tasks": tasks_summary(self.cfg)})
+        elif self.path.startswith("/api/capabilities"):
+            self._json({"capabilities": capability_cards(self.cfg)})
+        elif self.path.startswith("/api/tasks"):
+            self._json(tasks_summary(self.cfg))
         else:
             self._json({"ok": False, "error": "not found"}, 404)
 
+    def _relay_event(self, kind, body, mentions=None):
+        try:
+            r = relay_client(self.cfg)._call("POST", "/relay/events", {
+                "project_id": "agent-bus", "kind": kind, "visibility": "project",
+                "mentions": mentions or [], "body": body}, timeout=15)
+            return {"seq": r.get("seq"), "event_id": r.get("event_id")}
+        except Exception as e:
+            return {"error": str(e)[:200]}
+
+    def _task_post(self, req):
+        author = req.get("author_id") or "human:manto"
+        if author not in ("human:manto", "computer:manto", "phone:manto"):
+            return self._json({"ok": False, "error": f"channel cannot stamp author {author!r}"}, 403)
+        store = tsk.TaskStore(self.cfg["state_dir"])
+        if self.path == "/api/assign":
+            assignee = str(req.get("assignee") or "local:opencode:general")[:200]
+            text = str(req.get("text") or "")[:4000]
+            if not text.strip():
+                return self._json({"ok": False, "error": "empty text"}, 400)
+            rec = store.assign_direct(text, assignee, author)
+            ev = self._relay_event("message", f"[direct-assign] to={assignee} by={author}: {text}")
+            return self._json({"ok": True, "record": rec, "event": ev})
+        if self.path == "/api/bid-notice":
+            text = str(req.get("text") or "")[:4000]
+            if not text.strip():
+                return self._json({"ok": False, "error": "empty text"}, 400)
+            rec = store.bid_notice(text, author)
+            ev = self._relay_event("message", f"[bid-notice] by={author}: {text} (notice only, no auto-assign)")
+            return self._json({"ok": True, "record": rec, "event": ev})
+        # /api/approve
+        job_id = str(req.get("job_id") or "")
+        if not job_id:
+            return self._json({"ok": False, "error": "job_id required"}, 400)
+        try:
+            rec = store.decide_approval(job_id, bool(req.get("approve", True)), author)
+        except (KeyError, ValueError) as e:
+            return self._json({"ok": False, "error": str(e)}, 400)
+        ev = self._relay_event("message", f"[approval] job={job_id} {rec['decision']} by={author}")
+        return self._json({"ok": True, "record": rec, "event": ev})
+
     def do_POST(self):
-        if self.path != "/api/ping":
+        if self.path not in ("/api/ping", "/api/assign", "/api/bid-notice", "/api/approve"):
             return self._json({"ok": False, "error": "not found"}, 404)
         n = int(self.headers.get("Content-Length", 0))
         try:
             req = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             return self._json({"ok": False, "error": "bad json"}, 400)
+        if self.path in ("/api/assign", "/api/bid-notice", "/api/approve"):
+            return self._task_post(req)
         # Channel stamp: manual browser typing defaults human:manto; picker may
         # only choose human/human-device identities (UI offers only those).
         author = req.get("author_id") or "human:manto"

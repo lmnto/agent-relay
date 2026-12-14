@@ -27,9 +27,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import daemon as dm
     import claims as clm
+    import secretscan as secs
 except ImportError:
     from . import daemon as dm
     from . import claims as clm
+    from . import secretscan as secs
 
 PROJECT_ROOM = "#project:agent-bus"
 CLAIM_RE = re.compile(r"^\[(claim|release)\]\s+scope=(\S+)")
@@ -74,6 +76,8 @@ def relay_event_to_bus_text(ev):
     body = ev.get("body") or ""
     if isinstance(body, str) and body.startswith(RELAY_PREFIX):
         return None
+    if isinstance(body, str):
+        body, _kinds = secs.redact(body)  # scan before bus emit
     return (f"{RELAY_PREFIX} seq={ev.get('seq')} author={ev.get('author_id')} "
             f"kind={ev.get('kind')} job={ev.get('job_id') or '-'}\n{body}")
 
@@ -85,6 +89,7 @@ def bus_msg_to_relay_body(msg, room):
     body = msg.get("body") or ""
     if body.startswith(RELAY_PREFIX):
         return None
+    body, _kinds = secs.redact(body)  # scan before relay emit
     return {
         "project_id": "agent-bus",
         "kind": "message",

@@ -31,9 +31,13 @@ from pathlib import Path
 try:
     import identities as idm
     import claims as clm
+    import tasks as tsk
+    import secretscan as secs
 except ImportError:  # package import (local.daemon)
     from . import identities as idm
     from . import claims as clm
+    from . import tasks as tsk
+    from . import secretscan as secs
 
 ROOT_DEFAULT = r"C:\Users\totot\Documents\antigravity_projects"
 LEASE_SECS = 120
@@ -471,6 +475,16 @@ class Daemon:
             err = f"allow_write=false for write job type {jtype}"
             self.relay.release(job_id, err)
             return {"job_id": job_id, "status": "released", "exact_error": err}
+        # Approval gate: flagged jobs pause in blocked-approval until an
+        # owner (human:*) approves within 10 minutes. Never auto-approve.
+        if job.get("approval_required") or job.get("destructive"):
+            store = tsk.TaskStore(self.cfg["state_dir"])
+            if not store.approval_valid(job_id):
+                reason = ("destructive" if job.get("destructive") else "approval_required")
+                store.block_approval(job_id, reason)
+                err = f"blocked-approval: {reason} for {job_id}; owner approval required"
+                self.relay.release(job_id, err)
+                return {"job_id": job_id, "status": "released", "exact_error": err}
         if jtype in WRITE_TYPES:
             # Claim check before edits: bridge-owned scoped leases. A claim
             # held by another identity is told back explicitly, never overwritten.
@@ -526,6 +540,12 @@ class Daemon:
 
         envelope = self.wait_for_result(job, sid, admission_id, admitted_after_ms,
                                         conversation_id=cid)
+        # Secret scan before emit: redact any secret-shaped span in final_text.
+        if envelope.get("final_text"):
+            cleaned, kinds = secs.redact(envelope["final_text"])
+            if kinds:
+                envelope["final_text"] = cleaned
+                envelope["secret_scan"] = {"redacted": kinds}
         if envelope.get("status") == "failed" and str(envelope.get("exact_error", "")).startswith("timeout"):
             # Bounded timeout: release explicitly with the exact error instead
             # of posting a failed result, so the job reclaims cleanly.
