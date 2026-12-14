@@ -141,7 +141,7 @@ def collect_state(cfg):
         except Exception:
             pass
         if projects:
-            return "relay-v3", projects, events
+            return "relay-v4", projects, events
     except Exception:
         pass
     # --- local fallback ---
@@ -366,8 +366,16 @@ async function refresh(){
     var who=el("span","who"); who.appendChild(av);
     who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id+(it&&it.presence?" "+it.presence:""))); card.appendChild(who);
     var txt=ev.body||ev.final_text||"";
-    try{var p=JSON.parse(txt); if(p&&p.final_text) txt=p.final_text;}catch(e){}
+    var baton=null;
+    try{var p=JSON.parse(txt); if(p&&p.kind==="baton") baton=p; else if(p&&p.final_text) txt=p.final_text;}catch(e){}
     var body=el("div");
+    if(baton){
+      body.appendChild(el("p",null,"BATON R"+baton.round+" "+(baton.from_agent||"")+" -> "+(baton.to_agent||"")));
+      var mk=(baton.markers||[]); if(mk.length) body.appendChild(el("p","meta",mk[mk.length-1]));
+      if(baton.summary) body.appendChild(el("p",null,baton.summary));
+      if(baton.next_step) body.appendChild(el("p","meta","next: "+baton.next_step));
+      card.appendChild(body); th.appendChild(card); return;
+    }
     var full=txt, shown=txt.slice(0,6000);
     renderMd(body, shown); card.appendChild(body);
     if(full.length>6000){ var b=el("button",null,"Expand"); b.type="button";
