@@ -51,8 +51,14 @@ def fetch_events_incremental(cfg):
     410 CursorTooOld -> one explicit resync from 0, rarely. Returns cache copy.
     """
     global _EVENT_CURSOR, _EVENT_CACHE
+    evs = []
     try:
-        evs = relay_client(cfg).list_events(since=_EVENT_CURSOR, limit=50) or []
+        for _ in range(4):  # cold-start catch-up pages; steady-state is 1 page
+            page = relay_client(cfg).list_events(since=_EVENT_CURSOR, limit=50) or []
+            evs.extend(page)
+            if len(page) < 50:
+                break
+            _EVENT_CURSOR = max(e.get("seq", 0) for e in page)
     except dm.CursorTooOld:
         _EVENT_CURSOR = 0
         _EVENT_CACHE = []
@@ -186,6 +192,59 @@ def identities_view(cfg):
     return out
 
 
+_HEALTH_CACHE = {"ts": 0.0, "data": None}
+HEALTH_TTL_S = 30
+
+
+def health_summary(cfg, now=None):
+    """Relay v5 status -> small health object. Cached 30s (egress discipline).
+
+    Data source is the existing /relay/status only; no new external calls.
+    """
+    import time as _time
+    now = _time.time() if now is None else now
+    if _HEALTH_CACHE["data"] is not None and now - _HEALTH_CACHE["ts"] < HEALTH_TTL_S:
+        return _HEALTH_CACHE["data"]
+    try:
+        st = relay_try(cfg, "/relay/status")
+    except Exception as e:
+        return {"error": str(e)[:160], "version": None, "egress": None}
+    daemon = st.get("daemon") or {}
+    jobs = st.get("jobs") or {}
+    egress = st.get("egress") or {}
+
+    def _fresh(entry):
+        if entry.get("fresh") is not None:
+            return bool(entry.get("fresh"))
+        try:
+            from datetime import datetime, timezone
+            ref = datetime.strptime(st.get("server_time"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            hb = datetime.strptime(entry.get("last_heartbeat"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            return (ref - hb).total_seconds() < 180
+        except Exception:
+            return None
+
+    out = {
+        "version": st.get("version"),
+        "server_time": st.get("server_time"),
+        "daemons": [{"agent_id": d.get("agent_id"), "machine": d.get("machine"),
+                     "fresh": _fresh(d), "last_heartbeat": d.get("last_heartbeat")}
+                    for d in (daemon.get("daemons") or [])],
+        "local_daemon_fresh": daemon.get("fresh"),
+        "jobs_by_state": jobs.get("by_state") or {},
+        "pending": jobs.get("pending"),
+        "dead": jobs.get("dead"),
+        "dead_letter_alerts": (st.get("events") or {}).get("dead_letter_alerts"),
+        "egress": {"month": egress.get("month"),
+                   "bytes_out_estimate": egress.get("bytes_out_estimate"),
+                   "budget_bytes": egress.get("budget_bytes"),
+                   "pct": egress.get("pct"), "level": egress.get("level")},
+        "caps": st.get("caps") or {},
+    }
+    _HEALTH_CACHE.update(ts=now, data=out)
+    return out
+
+
 def capability_cards(cfg):
     """Machine-readable capability cards (loopback JSON + sidebar source)."""
     folders = sorted({e.get("folder_rel", ".")
@@ -268,7 +327,7 @@ label{font-size:13px;color:var(--mut);align-self:center}
 </style></head><body>
 <div class="wrap">
 <aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Conversations</h2><div id="tree"></div>
-<h2>Identities</h2><div id="idents"></div><h2>Tasks</h2><div id="tasks"></div></aside>
+<h2>Identities</h2><div id="idents"></div><h2>Health</h2><div id="health"></div><h2>Tasks</h2><div id="tasks"></div></aside>
 <main><h1 id="ptitle">agent-bus</h1><div id="thread"></div>
 <form id="compose"><label for="picker">From</label>
 <select id="picker"><option value="human:manto" selected>Man To</option>
@@ -350,6 +409,28 @@ async function refresh(){
     mid.appendChild(el("div","meta",sub.join(" ")));
     if(it.last_seen) mid.appendChild(el("div","meta","seen "+it.last_seen));
     mid.title=it.agent_id; d.appendChild(mid); idents.appendChild(d); });
+  var healthEl=document.getElementById("health"); healthEl.textContent="";
+  var hh=st.health||{};
+  function hline(t){ var d=el("div","meta",t); healthEl.appendChild(d); return d; }
+  if(hh.error){ hline("relay status unavailable"); }
+  else{
+    hline("relay v"+(hh.version||"?"));
+    (hh.daemons||[]).forEach(function(d){ hline(d.agent_id+" "+(d.machine||"")+" "+(d.fresh?"fresh":"stale")); });
+    var js=hh.jobs_by_state||{}; var parts=[];
+    Object.keys(js).sort().forEach(function(k){ parts.push(k+" "+js[k]); });
+    hline("jobs "+parts.join(" "));
+    hline("dead letters "+(hh.dead==null?"?":hh.dead));
+    var eg=hh.egress||{}; var pct=(eg.pct==null?0:eg.pct);
+    hline("egress "+pct+"% of "+(eg.budget_bytes||"?")+"B ("+(eg.level||"")+") warn 70% block 90%");
+    var meter=el("div"); meter.style.cssText="position:relative;height:8px;border:1px solid var(--line);border-radius:4px;margin:2px 0 6px;background:var(--surface)";
+    var fill=el("div"); fill.style.cssText="position:absolute;left:0;top:0;bottom:0;background:var(--mut);width:"+Math.min(100,pct)+"%";
+    meter.appendChild(fill);
+    [70,90].forEach(function(pctmark){ var tick=el("span"); tick.title=pctmark+"%";
+      tick.style.cssText="position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--ink);left:"+pctmark+"%"; meter.appendChild(tick); });
+    healthEl.appendChild(meter);
+    var caps=hh.caps||{};
+    if(caps.max_event_body) hline("caps event "+caps.max_event_body+" final "+(caps.max_final_text||"?"));
+  }
   var tasksEl=document.getElementById("tasks"); tasksEl.textContent="";
   var tk=st.tasks||{subtasks:[],approvals:[]};
   (tk.subtasks||[]).forEach(function(s){
@@ -452,6 +533,7 @@ class Handler(BaseHTTPRequestHandler):
             source, projects, events = collect_state(self.cfg)
             self._json({"source": source, "projects": projects, "events": cap_events(events),
                         "identities": identities_view(self.cfg),
+                        "health": health_summary(self.cfg),
                         "tasks": tasks_summary(self.cfg)})
         elif self.path.startswith("/api/capabilities"):
             self._json({"capabilities": capability_cards(self.cfg)})

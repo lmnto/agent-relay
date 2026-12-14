@@ -114,6 +114,38 @@ class UiServerTests(unittest.TestCase):
         self.assertLessEqual(len(capped[-1]["body"]), ui.MAX_BODY_CHARS)
         self.assertTrue(any(e.get("body_truncated") for e in capped))
 
+    def test_health_summary_shape_and_cache(self):
+        canned = {"version": 5, "server_time": "2026-12-14T11:34:43Z",
+                  "daemon": {"fresh": True, "daemons": [
+                      {"agent_id": "local:opencode:general", "machine": "Toto",
+                       "fresh": True, "last_heartbeat": "2026-12-14T11:34:31Z"}]},
+                  "jobs": {"by_state": {"done": 29, "dead": 2}, "pending": 0, "dead": 2},
+                  "events": {"dead_letter_alerts": 1},
+                  "egress": {"month": "2026-12", "bytes_out_estimate": 23538666,
+                             "budget_bytes": 800000000, "pct": 2.94, "level": "ok"},
+                  "caps": {"max_body": 131072, "max_instruction": 32768,
+                           "max_event_body": 8192, "max_final_text": 16384}}
+        calls = {"n": 0}
+        orig = ui.relay_try
+
+        def fake(cfg, path):
+            calls["n"] += 1
+            return canned
+
+        ui.relay_try = fake
+        ui._HEALTH_CACHE.update(ts=0.0, data=None)
+        try:
+            h = ui.health_summary({}, now=1000.0)
+            h2 = ui.health_summary({}, now=1010.0)  # within TTL: no extra call
+        finally:
+            ui.relay_try = orig
+        self.assertEqual(h["version"], 5)
+        self.assertEqual(h["egress"]["pct"], 2.94)
+        self.assertEqual(h["dead"], 2)
+        self.assertEqual(h["caps"]["max_event_body"], 8192)
+        self.assertEqual(h["daemons"][0]["agent_id"], "local:opencode:general")
+        self.assertEqual(calls["n"], 1)
+
     def test_contrast_main_text_pairs(self):
         self.assertGreaterEqual(contrast("#1a1a1a", "#ffffff"), 4.5)
         self.assertGreaterEqual(contrast("#47514b", "#ffffff"), 4.5)
