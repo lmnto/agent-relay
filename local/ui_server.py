@@ -279,7 +279,7 @@ label{font-size:13px;color:var(--mut);align-self:center}
 <button type="submit">Send</button><span class="meta" id="pingresult"></span></form></main></div>
 <script src="/vendor/markdown-it.min.js"></script>
 <script src="/vendor/purify.min.js"></script>
-<script src="/vendor/katex.min.js"></script>
+<!-- KaTeX lazy-loaded on first math (see renderMd): saves 277KB parse on math-free views. -->
 <script>
 "use strict";
 function el(tag, cls, text){var e=document.createElement(tag); if(cls)e.className=cls; if(text!=null)e.textContent=text; return e;}
@@ -298,8 +298,18 @@ function renderMd(container, src){
   var work = src.replace(/\\$\\$([\\s\\S]+?)\\$\\$|\\$([^$\\n]+?)\\$/g, function(m, d, i){
     maths.push({tex:(d!=null?d:i), display:d!=null}); return "\\u0001MATH"+(maths.length-1)+"\\u0001"; });
   var clean = window.DOMPurify.sanitize(md.render(work), PURIFY_CFG);
+  if(!window.katex){
+    clean = clean.replace(/\\u0001MATH(\\d+)\\u0001/g, function(m2, idx){
+      return "$" + maths[Number(idx)].tex + "$"; });
+  }
   container.innerHTML = clean;
   container.querySelectorAll("a").forEach(function(a){ a.setAttribute("rel","noopener"); a.setAttribute("target","_blank"); });
+  if(!window.katex && maths.length && !window._katexLoading){
+    window._katexLoading = true;
+    var ks = document.createElement("script"); ks.src = "/vendor/katex.min.js";
+    ks.onload = function(){ if(window.pollNow) window.pollNow(); };
+    document.head.appendChild(ks);
+  }
   if(window.katex){
     // Replace ONLY placeholder text nodes (never innerHTML from textContent:
     // that would un-escape escaped markup). KaTeX HTML goes in via a span 

@@ -95,7 +95,8 @@ class ConversationMap:
         self.path = os.path.join(state_dir, "conversations.json")
         self.data = {}
         if os.path.exists(self.path):
-            self.data = json.load(open(self.path, encoding="utf-8"))
+            with open(self.path, encoding="utf-8") as f:
+                self.data = json.load(f)
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -103,10 +104,16 @@ class ConversationMap:
             json.dump(self.data, f, indent=1)
         os.replace(tmp, self.path)
 
+    MAX_ENTRIES = 200
+
     def put(self, cid, session_id, folder_rel, title=None):
         self.data[cid] = {"session_id": session_id, "folder_rel": folder_rel,
                           "title": title or f"relay:{cid}",
                           "created_at": time.time(), "last_used_at": time.time()}
+        # Prune least-recently-used beyond cap so state stays bounded.
+        while len(self.data) > self.MAX_ENTRIES:
+            oldest = min(self.data, key=lambda k: self.data[k].get("last_used_at", 0))
+            del self.data[oldest]
         self.save()
 
     def get(self, cid):
@@ -796,11 +803,16 @@ class Daemon:
             pass
         done = 0
         releases = {}  # job_id -> consecutive release count this run
+        last_hb = 0.0
         while max_jobs is None or done < max_jobs:
-            try:
-                self.relay.heartbeat(self.heartbeat_payload())
-            except Exception:
-                pass
+            # Adaptive heartbeat: claim long-poll already spaces iterations
+            # ~25s idle; skip a redundant heartbeat if one is <20s old.
+            if time.time() - last_hb >= 20:
+                try:
+                    self.relay.heartbeat(self.heartbeat_payload())
+                except Exception:
+                    pass
+                last_hb = time.time()
             try:
                 job = self.relay.claim_next(25)
             except Exception:

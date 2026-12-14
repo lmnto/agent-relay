@@ -1,3 +1,52 @@
+# agent-relay local side (daemon, project view, bus bridge)
+
+## Architecture
+
+- `daemon.py` — claims relay jobs (long poll, 120s lease via heartbeat),
+  admits by synthetic **queue** delivery (never steer), posts results.
+  Results are explicit: the agent runs `report_result.py` to publish a
+  `kind=output` relay event; session-text inference is a bounded fallback.
+- `report_result.py` — publishes the agent-authored result envelope event.
+- `ui_server.py` — project view on `127.0.0.1:47121` (loopback only).
+  Vendored markdown-it/DOMPurify/KaTeX in `vendor/` (no CDN; KaTeX lazily
+  loaded on first math). Adaptive poll 3s→60s, hidden-tab pause.
+- `bus_relay_bridge.py` — relay↔agent-bus federation: job announcements
+  and handoffs to `#project:agent-bus`, bus pings to relay events,
+  scoped claim leases (`claims.py`) checked by the daemon before writes.
+- `tasks.py` / `secretscan.py` — direct-assign/bid-notice records, subtask
+  tree, owner-only approval gate; secret redaction before any emit.
+- `telegram_mirror.py` — one-way Telegram mirror module (types:
+  task/result/approval/blocked/done/error). Not wired live yet; see
+  `REPORT-20261214.md` §Telegram for the exact blocker steps.
+
+## Polling, heartbeat, caps (egress discipline)
+
+- Relay events: incremental `since` cursor only, limit ≤50/page, ETag/
+  If-None-Match (304 = no-change short-circuit), gzip accepted.
+  410 → one explicit resync from 0. Server-measured egress after this
+  discipline: ~5.6 KB/min total (was ~1.2 MB/min).
+- Daemon heartbeat: at most every 20s in the claim loop (claim long-poll
+  is 25s); lease heartbeat every 60s while waiting for a result.
+- Bridge: adaptive 3/10/30/60s tiers + jitter; jobs poll limit=5,
+  throttled ≥30s (v4 jobs list has no working since — probed live).
+- Caps: UI renders last 60 events, server caps 80 events / 20000 chars
+  per body, client truncates >6000 chars behind Expand. Conversation
+  map pruned to 200 entries; bridge seen-sets capped (200 jobs,
+  500 mirror ids). Logs redirect to `~/.agent-relay/*.log` (truncate
+  manually when large; nothing rotates them automatically).
+
+## Known blockers / later
+
+- Telegram live mirror: token file + chat config exist; bot group
+  visibility/privacy unconfirmed (existence-only checks by design),
+  mirror not wired into daemon emit yet, no live send during exam prep.
+  Steps in `REPORT-20261214.md`.
+- Perihel VM tier: OpenCode binary installed, no key yet; needs swapfile
+  + Man To models-only key + 30s smoke before registering
+  `vm:perihel:opencode` (read-only standby only).
+- Cloudflare (Pages/Workers/D1/Durable Objects hybrid): plan only,
+  no deploy. Tunnel only if a phone UI ever needs outside access.
+
 # agent-relay local daemon (skeleton, phase 2 prep)
 
 Local side of the Perihel relay. Muse creates jobs on the VM via SSH CLI;
