@@ -97,3 +97,14 @@ Lightpanda proof: pinned 1.0.6 x86_64 Linux 74M, sha256 a9bff4c0b8498433cd16d816
 Who assigns Muse down: Man To owner only, queued jobs inside envelope run, new write or irreversible waits approval naming job id 10 min. Telegram mirror notify only, relay truth. Project view events show local and VM results.
 Key needed: Man To creates Perihel own OpenCode models-only key, never copy Muse VM key, free model smoke gate 30s before claimable.
 Acceptance Meta down simulation: Muse unreachable, queued read-only job completes Perihel or local explicit event, write job completes local inside envelope or stays pending exact error, project view shows all from relay events, correct stamped authors, Lightpanda fetch event untrusted, no public port, no paid resource, egress small.
+
+## 4 hour build result 14 Dec 16:37 to 17:41 HKT
+Relay v4 live main 149483e, PR #1 merged local daemon 7306aa2, vm standby files pushed db51bb0. Tests relay 28, local 78, vm 7 pass.
+Swap 2GiB swappiness 10, journal 221.7M to 42.5M cap 100M, WAL 2.8M to 177K, relay RSS 58MB to 32MB, egress poller fixed 1.2MB/min to 5.6KB/min sample, gzip ETag incremental since adaptive poll.
+Rendering vendored markdown-it DOMPurify KaTeX no CDN, XSS proof zero, presence lineage initials colour, UI 127.0.0.1:47121.
+Agent-bus bridge acceptance job in #project:agent-bus, ping relay event, claim conflict told, restart replay no duplicate.
+Task distribution capability cards direct assign bid notice subtask approval owner secret scan folder allowlist token rotation backup restore maintenance dead letter alert quota fail closed.
+Perihel agent standby vm:perihel:opencode live event assignment based, Lightpanda untrusted, simulated outage jobs done, OpenCode serve on demand stopped. Muse no Linux self-host install, not faked.
+OpenCode muse-ember-1.1-free alive both Muse VM 6.7s and Perihel 7.9s cost 0. Root cause stdin EOF, automation must use </dev/null. Perihel auth 0 credentials free model works anonymous, perihel-vm models-only key via Muse Google browser route still worth stability, parent browser task required. Muse VM credential code wait Man To.
+Telegram mirror module mock tested, live send blocked exam disturbance and bot visibility unconfirmed, post-exam confirm and wire.
+Free tier audit pass no paid resource.
