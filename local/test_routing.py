@@ -50,5 +50,19 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(rt.check_assignee({}, rt.LOCAL))
 
 
+    def test_none_entries_and_duplicates_first_wins(self):
+        messy = [None, "junk", {"agent_id": rt.LOCAL, "presence": "offline"},
+                 {"agent_id": rt.LOCAL, "presence": "busy"}, None]
+        d = rt.decide("code_change", messy)  # first card (offline) wins -> no route
+        self.assertIsNone(d["assignee"])
+        d2 = rt.decide("  Code_Change  ", cards())  # strip+lower normalize
+        self.assertEqual(d2["assignee"], rt.LOCAL)
+        self.assertIn("mismatch", rt.check_assignee(None, rt.LOCAL))
+
+    def test_none_cards_and_types_never_raise(self):
+        self.assertIsNone(rt.decide(None, None)["assignee"])
+        self.assertIsNone(rt.decide("probe", [None])["assignee"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
