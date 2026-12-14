@@ -352,3 +352,128 @@ existing Perihel VM with SQLite on the existing disk.
 - Quota guard: poll incrementally with `since`, keep list limits small,
   and fail closed rather than upgrading anything when a free limit is
   near. No paid tier, no card link, no trial that converts to paid.
+
+## Relay v4: status, assignment, bids, subtasks, quota, backup
+
+Backward compatible. Health reports `"version": 4`. Existing pairing,
+heartbeat, claim, admitted, release, result, jobs, projects, and events
+flows are unchanged. New job columns `assignee_id` and `parent_job_id`
+default to null. Payload caps tightened: request body 128 KB, instruction
+32 KB, event body 8 KB, result `final_text` 16 KB. Send artifact links for
+anything larger.
+
+### Status dashboard
+
+```http
+GET /relay/status
+Authorization: Bearer <daemon token>
+```
+
+One page: version, daemon paired, fresh, busy, known conversation count,
+job counts by state, approval waiting, oldest pending age, event count and
+next seq, dead letter alert count, identity count, egress estimate, db and
+WAL sizes, payload caps. Muse side: `relayctl status`. Public
+`GET /relay/health` stays minimal and unauthenticated.
+
+### Capability cards
+
+```http
+GET /relay/capabilities
+Authorization: Bearer <daemon token>
+```
+
+One card per identity: agent_id, display name, kind, trust, presence,
+last seen, parent, capabilities, `accepts_assignment`, avatar. Muse side:
+`relayctl capabilities`. Responses over 1 KB are gzip encoded when the
+client sends `Accept-Encoding: gzip`. Identities and capabilities carry an
+`ETag`; `If-None-Match` gets `304`.
+
+### Direct assignment, bids, subtasks
+
+`relayctl create --assignee-id local:opencode:general --parent-job-id JOB`
+or `relayctl assign JOB --assignee-id ...`. Assignment writes an
+`assignment` event mentioning the assignee. Unassigned and `local:*` jobs
+are claimable by the daemon. Jobs assigned to `muse:*` or `human:*` wait
+for that agent and are skipped by daemon claim. Claim may send
+`{"agent_id": "..."}` to claim a job assigned to that exact id.
+`parent_job_id` must name an existing job; list children with
+`GET /relay/jobs?parent_job_id=JOB` or `relayctl list --parent-job-id JOB`.
+
+Bids are `bid` events on a job: daemon `POST /relay/jobs/{id}/bid`
+`{"body": "..."}` as a `local:*` author, or Muse side
+`relayctl bid JOB --body "..."`. A bid is a notice, not a claim; assignment
+still decides who runs the job.
+
+### Approval gate and dead letters
+
+Approval is unchanged: `approval_required` jobs are not claimable until
+`relayctl approve JOB`, which now also writes an `approval` event.
+`relayctl reject JOB` cancels a pending gated job. When a job goes `dead`
+(expiry, lease, or max attempts on release), relay writes one deduped
+`alert` event from `vm:perihel` mentioning `muse:cloud`, with the job id,
+title, and reason. Poll alerts with `GET /relay/events?kind=alert`.
+
+### Secret scan
+
+Job title and instruction, event bodies, and result `final_text`,
+`exact_error`, and `files_changed` are scanned for obvious secrets:
+private keys, GitHub, Slack, AWS, and `sk-` style tokens, bearer tokens,
+and credential assignments. A match is rejected with 400 and the secret is
+never echoed or stored. Ordinary prose about passwords passes.
+
+### Egress quota counter, fail closed
+
+Relay counts response payload bytes per UTC month in `egress_month`
+(estimate, compressed bytes when gzip is used). Budget defaults to
+800,000,000 bytes, below the 1 GB Always Free egress allowance, settable
+with `RELAY_EGRESS_BUDGET_BYTES`. At 70 percent, status level is `warn`.
+At 90 percent, level is `blocked` and bulk reads (`/relay/jobs`,
+`/relay/projects`, `/relay/events`, `/relay/identities`,
+`/relay/capabilities`) return 429. Heartbeat, claim, result, and status
+keep working so the bus never fully stops. Nothing is upgraded and no paid
+tier is enabled; the counter failing closed is the guard.
+
+### Backup, restore test, maintenance
+
+```text
+relayctl backup --out /opt/agent-relay/backup-YYYYMMDD.db
+relayctl restore-test --from /opt/agent-relay/backup-YYYYMMDD.db --to /tmp/restore-test.db
+relayctl maintenance
+```
+
+Backup uses the SQLite backup API, chmod 600, and reports integrity, job
+and event counts. Restore test restores into a separate path, refuses the
+live db path, opens the restored copy, and verifies counts and daemon
+pairing state. Maintenance runs WAL checkpoint truncate, optimize, and
+vacuum, and reports db and WAL sizes before and after. Relay also
+checkpoints the WAL passively on heartbeat when it passes 4 MB, caps the
+journal size limit at 8 MB, and uses synchronous NORMAL.
+
+### Token rotation
+
+Authenticated with the current token, so no pairing code is needed:
+
+```http
+POST /relay/daemon/rotate-token
+Authorization: Bearer <current daemon token>
+{"new_token": "<new daemon-generated token, at least 32 chars>"}
+```
+
+The old token stops working immediately. The daemon generates and stores
+the new token locally; it is never printed or committed. If the current
+token is lost, `relayctl pair-code` plus re-pairing replaces it instead.
+
+### Server hardening on Perihel
+
+2 GiB swapfile on the existing 30 GB standard disk, in `/etc/fstab`,
+`vm.swappiness=10` in `/etc/sysctl.d/99-perihel-swap.conf`. Journald capped
+by `/etc/systemd/journald.conf.d/perihel.conf`: `SystemMaxUse=100M`,
+`SystemKeepFree=1G`, `MaxRetentionSec=14day`, compression on. Copies live
+in `deploy/`. Relay still binds 127.0.0.1:47120 behind Caddy; no new public
+port. Free tier unchanged: same e2-micro, same disk, no new resource.
+
+Rate limit: 300 requests per minute per client and path, then 429. Legit
+daemon traffic is a few requests per minute per path. Clients must back
+off on 401, 429, and 5xx instead of tight retrying. The egress counter
+counts only responses that leave the VM (forwarded by Caddy or from a
+non-loopback client), not loopback calls.

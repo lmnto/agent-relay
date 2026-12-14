@@ -15,6 +15,8 @@ session_mode=current goes to the general/current chat. session_mode=reuse with
 an unknown identifier releases the job with an exact error. Never guess a chat.
 """
 import argparse
+import collections
+import gzip
 import hashlib
 import hmac
 import json
@@ -28,18 +30,23 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = 3
+VERSION = 4
 DEFAULT_PROJECT_ID = "agent-bus"
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EVENT_KINDS = {"ping", "broadcast", "message", "prompt", "output", "tool",
-               "status", "next_step", "approval", "error", "presence", "note"}
+               "status", "next_step", "approval", "error", "presence", "note",
+               "bid", "assignment", "alert"}
 EVENT_VISIBILITIES = {"project", "conversation", "private", "public"}
-MAX_EVENT_BODY = 16 * 1024
+MAX_EVENT_BODY = 8 * 1024
 LEASE_SECONDS = 120
 HEARTBEAT_FRESH_SECONDS = 90
 EXPIRY_DAYS = 7
 MAX_ATTEMPTS = 5
-MAX_BODY = 256 * 1024
+MAX_BODY = 128 * 1024
+MAX_INSTRUCTION = 32 * 1024
+MAX_FINAL_TEXT = 16 * 1024
+# GCP Always Free egress is 1 GB/month. Budget below it, fail closed at 90%.
+EGRESS_BUDGET_BYTES = int(os.environ.get("RELAY_EGRESS_BUDGET_BYTES", 800_000_000))
 JOB_TYPES = {"task", "summarise_file", "code_change", "build_test", "local_check", "question"}
 SESSION_MODES = {"new", "reuse", "current"}
 STATES = {"pending", "claimed", "admitted", "working", "done", "input_required", "dead", "cancelled"}
@@ -89,6 +96,30 @@ def deterministic_admission_id(job_id):
     return "adm_" + sha("agent-relay:" + job_id)[:24]
 
 
+SECRET_PATTERNS = [
+    ("private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("github token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("api key", re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b")),
+    ("aws key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}")),
+    ("credential assignment", re.compile(r"(?i)\b(?:password|passwd|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=]\s*[^\s]{8,}")),
+    ("slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+]
+
+
+def scan_secrets(text, field="body"):
+    """Reject obvious secrets in relay payloads. Never echo the match."""
+    if not text:
+        return
+    if not isinstance(text, str):
+        text = json.dumps(text)
+    for name, pat in SECRET_PATTERNS:
+        if pat.search(text):
+            raise ValueError(
+                f"secret scan rejected {field}: looks like a {name}; "
+                "send an artifact link, never a secret through the relay")
+
+
 def validate_project_id(project_id):
     if project_id is None or (isinstance(project_id, str)
                               and not project_id.strip()):
@@ -130,12 +161,21 @@ class Relay:
     def __init__(self, db_path):
         self.db_path = db_path
         self.lock = threading.Lock()
+        self.egress_budget_bytes = EGRESS_BUDGET_BYTES
+        self._egress_buf = 0
+        self._egress_reqs = 0
+        self.started_at = now()
         self._init_db()
 
     def _conn(self):
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_size_limit=8388608")
+        conn.execute("PRAGMA wal_autocheckpoint=256")
+        conn.execute("PRAGMA cache_size=-2000")
         return conn
 
     def _init_db(self):
@@ -227,6 +267,11 @@ class Relay:
                     ON events (project_id, seq);
                 CREATE INDEX IF NOT EXISTS idx_events_conversation_seq
                     ON events (conversation_id, seq);
+                CREATE TABLE IF NOT EXISTS egress_month (
+                    month TEXT PRIMARY KEY,
+                    bytes_out INTEGER NOT NULL DEFAULT 0,
+                    requests INTEGER NOT NULL DEFAULT 0
+                );
                 INSERT OR IGNORE INTO daemon (id) VALUES (1);
                 """
             )
@@ -237,6 +282,12 @@ class Relay:
                 c.execute("ALTER TABLE jobs ADD COLUMN author_id TEXT NOT NULL DEFAULT 'muse:cloud'")
             if "project_id" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN project_id TEXT NOT NULL DEFAULT 'agent-bus'")
+            if "assignee_id" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN assignee_id TEXT")
+            if "parent_job_id" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN parent_job_id TEXT")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_parent_seq "
+                      "ON jobs (parent_job_id, seq)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_seq "
                       "ON jobs (project_id, seq)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_conversation_seq "
@@ -343,8 +394,12 @@ class Relay:
             raise ValueError("title required")
         if not instruction:
             raise ValueError("instruction required")
-        if len(instruction) > 64 * 1024:
+        if len(title) > 200:
+            raise ValueError("title too large")
+        if len(instruction) > MAX_INSTRUCTION:
             raise ValueError("instruction too large, use an artifact link")
+        scan_secrets(title, "title")
+        scan_secrets(instruction, "instruction")
         jtype = spec.get("type") or "task"
         if jtype not in JOB_TYPES:
             raise ValueError(f"type not in allowlist: {jtype}")
@@ -362,6 +417,12 @@ class Relay:
         project_id = validate_project_id(spec.get("project_id"))
         author_id = spec.get("author_id") or "muse:cloud"
         self.require_identity(author_id)
+        assignee_id = spec.get("assignee_id") or None
+        if assignee_id:
+            self.require_identity(assignee_id)
+        parent_job_id = spec.get("parent_job_id") or None
+        if parent_job_id and not self.get_job(parent_job_id):
+            raise ValueError(f"unknown parent_job_id: {parent_job_id}")
         approval_required = bool(spec.get("approval_required"))
         limits = {
             "correspondence_rounds": 8,
@@ -378,8 +439,9 @@ class Relay:
                 """INSERT INTO jobs (job_id, project_id, conversation_id, folder, create_folder,
                    session_mode, type, title, instruction, allow_write, allow_network,
                    approval_required, approval_status, limits_json, origin, author_id, state,
-                   max_attempts, created_at, expires_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?,?)""",
+                   max_attempts, created_at, expires_at, updated_at,
+                   assignee_id, parent_job_id)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?,?,?,?)""",
                 (
                     job_id, project_id, conversation_id, folder, int(bool(spec.get("create_folder"))),
                     session_mode, jtype, title, instruction,
@@ -388,10 +450,17 @@ class Relay:
                     "pending" if approval_required else "not_required",
                     json.dumps(limits), origin, author_id,
                     int(spec.get("max_attempts") or MAX_ATTEMPTS),
-                    t, t + expiry_days * 86400, t,
+                    t, t + expiry_days * 86400, t, assignee_id, parent_job_id,
                 ),
             )
-        return self.get_job(job_id)
+        job = self.get_job(job_id)
+        if assignee_id:
+            self.create_event(
+                {"kind": "assignment", "job_id": job_id,
+                 "body": f"assigned to {assignee_id}: {title}",
+                 "mentions": [assignee_id]},
+                author_prefixes=("vm:",), default_author="vm:perihel")
+        return job
 
     def _row_to_job(self, row):
         job = dict(row)
@@ -403,6 +472,8 @@ class Relay:
         raw_result = job.pop("result_json")
         job["result"] = json.loads(raw_result) if raw_result else None
         job.setdefault("author_id", "muse:cloud")
+        job.setdefault("assignee_id", None)
+        job.setdefault("parent_job_id", None)
         job["project_id"] = job.get("project_id") or DEFAULT_PROJECT_ID
         # status is a read alias of state for UI clients; state stays canonical.
         job["status"] = job["state"]
@@ -420,7 +491,7 @@ class Relay:
         return self._row_to_job(row) if row else None
 
     def list_jobs(self, state=None, limit=50, project_id=None,
-                  conversation_id=None):
+                  conversation_id=None, assignee_id=None, parent_job_id=None):
         """Recent jobs first. Each job carries project_id, conversation_id,
         state plus status alias, instruction, author/author_id, and result
         (with its own author/author_id) when reported."""
@@ -437,11 +508,17 @@ class Relay:
         if conversation_id:
             where.append("conversation_id=?")
             params.append(str(conversation_id))
+        if assignee_id:
+            where.append("assignee_id=?")
+            params.append(str(assignee_id))
+        if parent_job_id:
+            where.append("parent_job_id=?")
+            params.append(str(parent_job_id))
         sql = "SELECT * FROM jobs"
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY seq DESC LIMIT ?"
-        params.append(clamp_limit(limit, default=50, maximum=200))
+        params.append(clamp_limit(limit, default=50, maximum=100))
         with self._conn() as c:
             rows = c.execute(sql, params).fetchall()
         return [self._row_to_job(r) for r in rows]
@@ -520,6 +597,7 @@ class Relay:
         body = spec.get("body") or ""
         if not isinstance(body, str):
             raise ValueError("body must be a string")
+        scan_secrets(body, "event body")
         if len(body) > MAX_EVENT_BODY:
             raise ValueError("body too large, keep relay payloads small "
                              "and use an artifact link")
@@ -600,7 +678,7 @@ class Relay:
             params.append(kind)
         sql = ("SELECT * FROM events WHERE " + " AND ".join(where)
                + " ORDER BY seq ASC LIMIT ?")
-        params.append(clamp_limit(limit, default=100, maximum=500))
+        params.append(clamp_limit(limit, default=50, maximum=200))
         with self._conn() as c:
             rows = c.execute(sql, params).fetchall()
         events = [self._row_to_event(r) for r in rows]
@@ -613,11 +691,17 @@ class Relay:
         or dead at max attempts."""
         t = now()
         with self.lock, self._conn() as c:
+            expired = c.execute(
+                """SELECT job_id, project_id, conversation_id, title FROM jobs
+                   WHERE state='pending' AND expires_at<?""", (t,)).fetchall()
             c.execute(
                 """UPDATE jobs SET state='dead', exact_error='expired before claim',
                    updated_at=? WHERE state='pending' AND expires_at<?""", (t, t))
+            for r in expired:
+                self._dead_letter(c, r, "expired before claim")
             rows = c.execute(
-                """SELECT job_id, attempts, max_attempts FROM jobs
+                """SELECT job_id, project_id, conversation_id, title,
+                          attempts, max_attempts FROM jobs
                    WHERE state IN ('claimed','admitted','working')
                    AND lease_expires_at IS NOT NULL AND lease_expires_at<?""",
                 (t,)).fetchall()
@@ -628,12 +712,254 @@ class Relay:
                     """UPDATE jobs SET state=?, attempts=?, lease_expires_at=NULL,
                        exact_error='lease expired, reclaimed', updated_at=?
                        WHERE job_id=?""", (state, attempts, t, r["job_id"]))
+                if state == "dead":
+                    self._dead_letter(c, r, "lease expired, max attempts")
+
+    def _dead_letter(self, c, row, reason):
+        """Alert event on transition to dead. Deduped per job."""
+        job_id = row["job_id"]
+        exists = c.execute(
+            "SELECT 1 FROM events WHERE job_id=? AND kind='alert'", (job_id,)).fetchone()
+        if exists:
+            return
+        c.execute(
+            """INSERT INTO events (event_id, project_id, conversation_id,
+               job_id, author_id, kind, body, visibility, mentions, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            ("evt_" + secrets.token_hex(8),
+             row["project_id"] or DEFAULT_PROJECT_ID, row["conversation_id"],
+             job_id, "vm:perihel", "alert",
+             f"dead letter: job {job_id} ({row['title']}) is dead: {reason}",
+             "project", json.dumps(["muse:cloud"]), now()))
+
+    def assign_job(self, job_id, assignee_id):
+        self.require_identity(assignee_id)
+        job = self.get_job(job_id)
+        if not job:
+            return None
+        with self.lock, self._conn() as c:
+            c.execute("UPDATE jobs SET assignee_id=?, updated_at=? WHERE job_id=?",
+                      (assignee_id, now(), job_id))
+        self.create_event(
+            {"kind": "assignment", "job_id": job_id,
+             "body": f"assigned to {assignee_id}: {job['title']}",
+             "mentions": [assignee_id]},
+            author_prefixes=("vm:",), default_author="vm:perihel")
+        return self.get_job(job_id)
+
+    def bid(self, job_id, author_id, body, author_prefixes=None):
+        job = self.get_job(job_id)
+        if not job:
+            return None
+        return self.create_event(
+            {"kind": "bid", "job_id": job_id,
+             "body": body or f"bid from {author_id} for {job['title']}",
+             "author_id": author_id, "mentions": [job["author_id"]]},
+            author_prefixes=author_prefixes,
+            default_author=author_id)
+
+    def capability_cards(self):
+        cards = []
+        for ident in self.list_identities():
+            cards.append({
+                "agent_id": ident["agent_id"],
+                "display_name": ident["display_name"],
+                "kind": ident["kind"], "trust": ident["trust"],
+                "presence": ident["presence"], "last_seen": ident["last_seen"],
+                "parent_id": ident["parent_id"],
+                "capabilities": ident["capabilities"],
+                "accepts_assignment": ident["trust"] != "untrusted-output",
+                "avatar": ident["avatar"]})
+        return cards
+
+    # ---------- egress quota estimate, fail closed ----------
+    def _egress_month(self):
+        return time.strftime("%Y-%m", time.gmtime(now()))
+
+    def record_egress(self, nbytes):
+        self._egress_buf += int(nbytes)
+        self._egress_reqs += 1
+        if self._egress_buf >= 32768:
+            self._flush_egress()
+
+    def _flush_egress(self):
+        if not self._egress_buf and not self._egress_reqs:
+            return
+        with self.lock, self._conn() as c:
+            c.execute(
+                """INSERT INTO egress_month (month, bytes_out, requests)
+                   VALUES (?,?,?) ON CONFLICT(month) DO UPDATE SET
+                   bytes_out=bytes_out+excluded.bytes_out,
+                   requests=requests+excluded.requests""",
+                (self._egress_month(), self._egress_buf, self._egress_reqs))
+        self._egress_buf = 0
+        self._egress_reqs = 0
+
+    def egress_status(self):
+        self._flush_egress()
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM egress_month WHERE month=?",
+                            (self._egress_month(),)).fetchone()
+        used = row["bytes_out"] if row else 0
+        reqs = row["requests"] if row else 0
+        budget = max(1, int(self.egress_budget_bytes))
+        pct = round(100.0 * used / budget, 2)
+        level = "blocked" if pct >= 90 else ("warn" if pct >= 70 else "ok")
+        return {"month": self._egress_month(), "bytes_out_estimate": used,
+                "requests": reqs, "budget_bytes": budget, "pct": pct,
+                "level": level,
+                "note": "payload bytes only, estimate; budget set below the "
+                        "1 GB Always Free egress allowance"}
+
+    def status(self):
+        """One page health dashboard. Daemon auth over HTTP, local via relayctl."""
+        self.sweep()
+        t = now()
+        with self._conn() as c:
+            states = {r["state"]: r["n"] for r in c.execute(
+                "SELECT state, COUNT(*) n FROM jobs GROUP BY state")}
+            oldest = c.execute(
+                """SELECT MIN(created_at) m FROM jobs
+                   WHERE state='pending'""").fetchone()["m"]
+            approval_waiting = c.execute(
+                """SELECT COUNT(*) n FROM jobs WHERE state='pending'
+                   AND approval_required=1
+                   AND approval_status='pending'""").fetchone()["n"]
+            ev = c.execute(
+                "SELECT COUNT(*) n, COALESCE(MAX(seq),0) mx FROM events").fetchone()
+            dead_alerts = c.execute(
+                "SELECT COUNT(*) n FROM events WHERE kind='alert'").fetchone()["n"]
+        daemon = self.daemon_status()
+        sizes = {}
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                sizes["db" + (suffix or "") + "_bytes"] = os.path.getsize(
+                    self.db_path + suffix)
+            except OSError:
+                sizes["db" + (suffix or "") + "_bytes"] = 0
+        return {
+            "ok": True, "service": "agent-relay", "version": VERSION,
+            "server_time": iso(t),
+            "daemon": {"paired": daemon["paired"], "machine": daemon["machine"],
+                       "fresh": self.heartbeat_fresh(),
+                       "last_heartbeat": daemon["last_heartbeat"],
+                       "busy": bool(daemon["busy"]),
+                       "opencode_running": bool(daemon["opencode_running"]),
+                       "known_conversations": len(daemon["known_conversations"])},
+            "jobs": {"by_state": states, "pending": states.get("pending", 0),
+                     "dead": states.get("dead", 0),
+                     "approval_waiting": approval_waiting,
+                     "oldest_pending_age_seconds":
+                         int(t - oldest) if oldest else None},
+            "events": {"count": ev["n"], "next_seq": ev["mx"] + 1,
+                       "dead_letter_alerts": dead_alerts},
+            "identities": len(self.list_identities()),
+            "egress": self.egress_status(),
+            "storage": sizes,
+            "caps": {"max_body": MAX_BODY, "max_instruction": MAX_INSTRUCTION,
+                     "max_event_body": MAX_EVENT_BODY,
+                     "max_final_text": MAX_FINAL_TEXT},
+        }
+
+    def backup_db(self, out_path):
+        if os.path.abspath(out_path) == os.path.abspath(self.db_path):
+            raise ValueError("backup path must differ from live db")
+        src = sqlite3.connect(self.db_path)
+        try:
+            dst = sqlite3.connect(out_path)
+            try:
+                src.backup(dst)
+                integrity = dst.execute("PRAGMA integrity_check").fetchone()[0]
+                jobs = dst.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+                events = dst.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        os.chmod(out_path, 0o600)
+        return {"backup": out_path, "bytes": os.path.getsize(out_path),
+                "integrity": integrity, "jobs": jobs, "events": events}
+
+    def restore_test(self, src_path, dest_path):
+        """Restore src into a temp dest and verify. Never touches live db."""
+        if os.path.abspath(dest_path) == os.path.abspath(self.db_path):
+            raise ValueError("restore-test dest must not be the live db")
+        if not os.path.exists(src_path):
+            raise ValueError(f"backup not found: {src_path}")
+        src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+        try:
+            dst = sqlite3.connect(dest_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        restored = Relay(dest_path)
+        st = restored.status()
+        return {"restored_to": dest_path, "integrity": "ok",
+                "jobs": sum(st["jobs"]["by_state"].values()),
+                "events": st["events"]["count"],
+                "daemon_paired": st["daemon"]["paired"],
+                "version": st["version"]}
+
+    def maintenance(self):
+        before = {suf: (os.path.getsize(self.db_path + suf)
+                        if os.path.exists(self.db_path + suf) else 0)
+                  for suf in ("", "-wal")}
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn.isolation_level = None
+        try:
+            checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            conn.execute("PRAGMA optimize")
+            conn.execute("VACUUM")
+            checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            conn.close()
+        after = {suf: (os.path.getsize(self.db_path + suf)
+                       if os.path.exists(self.db_path + suf) else 0)
+                 for suf in ("", "-wal")}
+        return {"checkpoint": list(checkpoint), "integrity": integrity,
+                "db_bytes_before": before[""], "db_bytes_after": after[""],
+                "wal_bytes_before": before["-wal"],
+                "wal_bytes_after": after["-wal"]}
+
+    def rotate_token(self, new_token):
+        """Daemon-authenticated rotation: old token stops working at once."""
+        if not new_token or len(new_token) < 32:
+            raise ValueError("new token of at least 32 chars required")
+        with self.lock, self._conn() as c:
+            row = c.execute("SELECT token_hash FROM daemon WHERE id=1").fetchone()
+            if not row or not row["token_hash"]:
+                raise PermissionError("daemon not paired")
+            c.execute("UPDATE daemon SET token_hash=? WHERE id=1",
+                      (sha(new_token),))
+        return {"rotated": True}
 
     def approve_job(self, job_id):
         with self.lock, self._conn() as c:
             cur = c.execute(
                 "UPDATE jobs SET approval_status='approved', updated_at=? WHERE job_id=?",
                 (now(), job_id))
+            if cur.rowcount == 0:
+                return None
+        job = self.get_job(job_id)
+        if job and job["approval_required"]:
+            self.create_event(
+                {"kind": "approval", "job_id": job_id,
+                 "body": f"approved: {job['title']}",
+                 "mentions": [job["assignee_id"] or "local:opencode:general"]},
+                author_prefixes=("vm:",), default_author="vm:perihel")
+        return job
+
+    def reject_job(self, job_id, reason="approval rejected"):
+        with self.lock, self._conn() as c:
+            cur = c.execute(
+                """UPDATE jobs SET approval_status='rejected',
+                   state='cancelled', exact_error=?, updated_at=?
+                   WHERE job_id=? AND state='pending'""",
+                (reason, now(), job_id))
             if cur.rowcount == 0:
                 return None
         return self.get_job(job_id)
@@ -770,7 +1096,14 @@ class Relay:
                     upserted.append(aid)
                 except ValueError as e:
                     rejected.append(str(e))
-        return {"ok": True, "server_time": iso(t), "pending": pending,
+        try:
+            if os.path.getsize(self.db_path + "-wal") > 4 * 1024 * 1024:
+                with self._conn() as c2:
+                    c2.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except OSError:
+            pass
+        return {"ok": True, "version": VERSION, "server_time": iso(t),
+                "pending": pending,
                 "lease_seconds": LEASE_SECONDS,
                 "identities_upserted": upserted,
                 "identities_rejected": rejected}
@@ -796,16 +1129,20 @@ class Relay:
                     and now() - row["last_heartbeat"] <= HEARTBEAT_FRESH_SECONDS)
 
     # ---------- claim / admitted / release / result ----------
-    def claim_once(self):
+    def claim_once(self, agent_id=None):
         self.sweep()
         if not self.heartbeat_fresh():
             return None, "heartbeat_stale"
         t = now()
         with self.lock, self._conn() as c:
+            # Direct assignment: unassigned and local:* jobs are claimable by
+            # the daemon. Jobs assigned to muse:*/human:* wait for that agent.
             row = c.execute(
                 """SELECT * FROM jobs WHERE state='pending' AND expires_at>?
                    AND (approval_required=0 OR approval_status='approved')
-                   ORDER BY seq ASC LIMIT 1""", (t,)).fetchone()
+                   AND (assignee_id IS NULL OR assignee_id LIKE 'local:%'
+                        OR assignee_id=?)
+                   ORDER BY seq ASC LIMIT 1""", (t, agent_id or "")).fetchone()
             if not row:
                 return None, "empty"
             c.execute(
@@ -826,10 +1163,10 @@ class Relay:
         }
         return job, "claimed"
 
-    def claim_long_poll(self, wait_seconds):
+    def claim_long_poll(self, wait_seconds, agent_id=None):
         deadline = now() + max(0, min(wait_seconds, 25))
         while True:
-            job, why = self.claim_once()
+            job, why = self.claim_once(agent_id=agent_id)
             if job or why == "heartbeat_stale":
                 return job, why
             if now() >= deadline:
@@ -867,6 +1204,8 @@ class Relay:
                 """UPDATE jobs SET state=?, attempts=?, lease_expires_at=NULL,
                    exact_error=?, updated_at=? WHERE job_id=?""",
                 (state, attempts, exact_error or "released", t, job_id))
+            if state == "dead":
+                self._dead_letter(c, row, exact_error or "released, max attempts")
         return self.get_job(job_id)
 
     def result(self, job_id, spec):
@@ -876,6 +1215,11 @@ class Relay:
         job = self.get_job(job_id)
         if not job:
             return None
+        if len(spec.get("final_text") or "") > MAX_FINAL_TEXT:
+            raise ValueError("final_text too large, use an artifact link")
+        scan_secrets(spec.get("final_text") or "", "final_text")
+        scan_secrets(spec.get("exact_error") or "", "exact_error")
+        scan_secrets(spec.get("files_changed") or [], "files_changed")
         author_id = spec.get("author_id") or "local:opencode:general"
         author = self.require_identity(author_id)
         envelope = {
@@ -925,19 +1269,60 @@ class Relay:
 
 # ---------- HTTP ----------
 def make_handler(relay):
+    # Per (client, path) rate limit. Legit daemon traffic is a few requests
+    # per minute per path; a tight retry loop gets 429 instead of burning
+    # CPU, journal space, and egress. Buckets are per path so a flood on a
+    # wrong path cannot starve heartbeat or claim.
+    hits = collections.defaultdict(collections.deque)
+    hits_lock = threading.Lock()
+
+    def rate_limited(client, path):
+        t = now()
+        with hits_lock:
+            q = hits[(client, path)]
+            while q and q[0] < t - 60:
+                q.popleft()
+            if len(q) >= 300:
+                return True
+            q.append(t)
+            return False
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
             sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
-        def _send(self, code, obj):
-            body = json.dumps(obj).encode()
+        def _send(self, code, obj, etag=False):
+            body = json.dumps(obj, separators=(",", ":")).encode()
+            if etag and code == 200:
+                tag = '"' + hashlib.sha256(body).hexdigest()[:24] + '"'
+                if self.headers.get("If-None-Match") == tag:
+                    self.send_response(304)
+                    self.send_header("ETag", tag)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            else:
+                tag = None
+            encoding = None
+            if len(body) > 1024 and "gzip" in (
+                    self.headers.get("Accept-Encoding") or ""):
+                body = gzip.compress(body, compresslevel=6)
+                encoding = "gzip"
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            if encoding:
+                self.send_header("Content-Encoding", encoding)
+            if tag:
+                self.send_header("ETag", tag)
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            if self.headers.get("X-Forwarded-For") or \
+                    self.client_address[0] not in ("127.0.0.1", "::1"):
+                relay.record_egress(len(body))
 
         def _body(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -955,37 +1340,55 @@ def make_handler(relay):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             q = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+            if rate_limited(self.client_address[0], path):
+                return self._send(429, {"error": "rate limited, back off"})
             try:
                 if path == "/relay/health":
                     return self._send(200, {"ok": True, "service": "agent-relay",
                                             "version": VERSION})
                 if path in ("/relay/identities", "/relay/jobs",
-                            "/relay/projects", "/relay/events") or \
+                            "/relay/projects", "/relay/events",
+                            "/relay/status", "/relay/capabilities") or \
                         re.fullmatch(r"/relay/jobs/([^/]+)", path):
                     if not self._daemon_auth():
                         return self._send(401, {"error": "daemon token rejected"})
                 else:
                     return self._send(404, {"error": "not found"})
+                if path == "/relay/status":
+                    return self._send(200, relay.status())
+                if relay.egress_status()["level"] == "blocked":
+                    return self._send(429, {
+                        "error": "egress budget 90% reached, bulk reads "
+                                 "paused until next month; heartbeat, "
+                                 "claim and result still work",
+                        "egress": relay.egress_status()})
+                if path == "/relay/capabilities":
+                    return self._send(200, {"capabilities":
+                                            relay.capability_cards()},
+                                      etag=True)
                 if path == "/relay/identities":
-                    return self._send(200, {"identities": relay.list_identities()})
+                    return self._send(200, {"identities": relay.list_identities()},
+                                      etag=True)
                 if path == "/relay/jobs":
                     jobs = relay.list_jobs(
                         state=q.get("state") or q.get("status"),
                         limit=q.get("limit") or 50,
                         project_id=q.get("project_id"),
-                        conversation_id=q.get("conversation_id"))
-                    return self._send(200, {"jobs": jobs, "count": len(jobs)})
+                        conversation_id=q.get("conversation_id"),
+                        assignee_id=q.get("assignee_id"),
+                        parent_job_id=q.get("parent_job_id"))
+                    return self._send(200, {"jobs": jobs, "count": len(jobs)}, etag=True)
                 if path == "/relay/projects":
                     projects = relay.list_projects()
                     return self._send(200, {"projects": projects,
-                                            "count": len(projects)})
+                                            "count": len(projects)}, etag=True)
                 if path == "/relay/events":
                     return self._send(200, relay.list_events(
                         since=q.get("since") or q.get("since_seq") or 0,
                         limit=q.get("limit") or 100,
                         project_id=q.get("project_id"),
                         conversation_id=q.get("conversation_id"),
-                        kind=q.get("kind")))
+                        kind=q.get("kind")), etag=True)
                 m = re.fullmatch(r"/relay/jobs/([^/]+)", path)
                 job = relay.get_job(m.group(1))
                 if not job:
@@ -998,6 +1401,8 @@ def make_handler(relay):
 
         def do_POST(self):
             path = urlparse(self.path).path.rstrip("/") or "/"
+            if rate_limited(self.client_address[0], path):
+                return self._send(429, {"error": "rate limited, back off"})
             try:
                 spec = self._body()
                 if path == "/relay/pair":
@@ -1011,8 +1416,13 @@ def make_handler(relay):
                     return self._send(401, {"error": "daemon token rejected"})
                 if path == "/relay/daemon/heartbeat":
                     return self._send(200, relay.heartbeat(spec))
+                if path == "/relay/daemon/rotate-token":
+                    return self._send(200, relay.rotate_token(
+                        spec.get("new_token")))
                 if path == "/relay/daemon/claim":
-                    job, why = relay.claim_long_poll(float(spec.get("wait_seconds") or 20))
+                    job, why = relay.claim_long_poll(
+                        float(spec.get("wait_seconds") or 20),
+                        agent_id=spec.get("agent_id"))
                     if job:
                         return self._send(200, {"job": job})
                     return self._send(200, {"job": None, "reason": why})
@@ -1022,6 +1432,16 @@ def make_handler(relay):
                         spec, author_prefixes=("local:",),
                         default_author="local:opencode:general")
                     return self._send(201, event)
+                mb = re.fullmatch(r"/relay/jobs/([^/]+)/bid", path)
+                if mb:
+                    ev = relay.bid(
+                        mb.group(1),
+                        spec.get("author_id") or "local:opencode:general",
+                        spec.get("body") or "",
+                        author_prefixes=("local:",))
+                    if not ev:
+                        return self._send(404, {"error": "job not found"})
+                    return self._send(201, ev)
                 m = re.fullmatch(r"/relay/jobs/([^/]+)/(admitted|release|result)", path)
                 if m:
                     job_id, action = m.group(1), m.group(2)
@@ -1071,12 +1491,16 @@ def relayctl(argv):
     c.add_argument("--approval-required", action="store_true")
     c.add_argument("--author-id", default="muse:cloud")
     c.add_argument("--project-id", default=DEFAULT_PROJECT_ID)
+    c.add_argument("--assignee-id")
+    c.add_argument("--parent-job-id")
 
     ls = sub.add_parser("list")
     ls.add_argument("--state")
     ls.add_argument("--limit", type=int, default=20)
     ls.add_argument("--project-id")
     ls.add_argument("--conversation-id")
+    ls.add_argument("--assignee-id")
+    ls.add_argument("--parent-job-id")
 
     sub.add_parser("projects")
 
@@ -1114,9 +1538,35 @@ def relayctl(argv):
 
     sub.add_parser("daemon-status")
     sub.add_parser("identities")
+    sub.add_parser("status")
+    sub.add_parser("capabilities")
+    sub.add_parser("maintenance")
+    bk = sub.add_parser("backup")
+    bk.add_argument("--out", required=True)
+    rt = sub.add_parser("restore-test")
+    rt.add_argument("--from", dest="src", required=True)
+    rt.add_argument("--to", required=True)
+    asg = sub.add_parser("assign")
+    asg.add_argument("job_id")
+    asg.add_argument("--assignee-id", required=True)
+    bd = sub.add_parser("bid")
+    bd.add_argument("job_id")
+    bd.add_argument("--body", default="")
+    bd.add_argument("--author-id", default="muse:cloud")
+    rj = sub.add_parser("reject")
+    rj.add_argument("job_id")
+    rj.add_argument("--reason", default="approval rejected")
 
     args = p.parse_args(argv)
     relay = Relay(args.db)
+    try:
+        return _relayctl_run(args, relay)
+    except (ValueError, PermissionError) as e:
+        print(json.dumps({"error": str(e)}))
+        return 1
+
+
+def _relayctl_run(args, relay):
     if args.cmd == "create":
         out = relay.create_job({
             "title": args.title, "instruction": args.instruction,
@@ -1127,11 +1577,15 @@ def relayctl(argv):
             "approval_required": args.approval_required,
             "author_id": args.author_id,
             "project_id": args.project_id,
+            "assignee_id": args.assignee_id,
+            "parent_job_id": args.parent_job_id,
         })
     elif args.cmd == "list":
         out = relay.list_jobs(args.state, args.limit,
                               project_id=args.project_id,
-                              conversation_id=args.conversation_id)
+                              conversation_id=args.conversation_id,
+                              assignee_id=args.assignee_id,
+                              parent_job_id=args.parent_job_id)
     elif args.cmd == "projects":
         out = relay.list_projects()
     elif args.cmd == "event" and args.event_cmd == "create":
@@ -1162,6 +1616,23 @@ def relayctl(argv):
         out = relay.daemon_status()
     elif args.cmd == "identities":
         out = relay.list_identities()
+    elif args.cmd == "status":
+        out = relay.status()
+    elif args.cmd == "capabilities":
+        out = relay.capability_cards()
+    elif args.cmd == "maintenance":
+        out = relay.maintenance()
+    elif args.cmd == "backup":
+        out = relay.backup_db(args.out)
+    elif args.cmd == "restore-test":
+        out = relay.restore_test(args.src, args.to)
+    elif args.cmd == "assign":
+        out = relay.assign_job(args.job_id, args.assignee_id)
+    elif args.cmd == "bid":
+        out = relay.bid(args.job_id, args.author_id, args.body,
+                        author_prefixes=("muse:", "vm:"))
+    elif args.cmd == "reject":
+        out = relay.reject_job(args.job_id, args.reason)
     else:
         out = None
     print(json.dumps(out, indent=2))

@@ -54,3 +54,21 @@ returns it in the job. Muse reports it back so later jobs can reuse the chat.
 GCP e2-micro always free VM already running Perihel, SQLite file on existing
 disk, Caddy already running, GitHub free plan public repo. No new cloud
 resources, no paid services, no firewall changes.
+
+## Relay v4 commands
+
+```text
+relayctl status
+relayctl capabilities
+relayctl create --title "..." --instruction "..." --assignee-id local:opencode:general --parent-job-id JOB_ID
+relayctl assign JOB_ID --assignee-id muse:cloud
+relayctl bid JOB_ID --body "can take this"
+relayctl reject JOB_ID
+relayctl backup --out /opt/agent-relay/backup-YYYYMMDD.db
+relayctl restore-test --from /opt/agent-relay/backup-YYYYMMDD.db --to /tmp/restore-test.db
+relayctl maintenance
+```
+
+Status is the one page dashboard: daemon, jobs by state, dead letters,
+egress estimate against the 800 MB budget (warn at 70 percent, bulk reads
+blocked at 90 percent), db and WAL sizes. See PROTOCOL.md, Relay v4.

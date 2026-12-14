@@ -65,7 +65,7 @@ class RelayTest(unittest.TestCase):
         status, out = self.call("GET", "/relay/health")
         self.assertEqual(status, 200)
         self.assertTrue(out["ok"])
-        self.assertEqual(out["version"], 3)
+        self.assertEqual(out["version"], 4)
 
     def test_create_new_conversation_generates_id(self):
         job = self.relay.create_job({"title": "t", "instruction": "do it",
@@ -491,6 +491,186 @@ class RelayTest(unittest.TestCase):
             capture_output=True, text=True, timeout=30)
         self.assertNotEqual(r.returncode, 0)
 
+    # ---------- v4 ----------
+    def test_v4_status_and_capabilities_auth(self):
+        status, _ = self.call("GET", "/relay/status")
+        self.assertEqual(status, 401)
+        self.pair_and_heartbeat()
+        status, out = self.call("GET", "/relay/status", token=TOKEN)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["version"], 4)
+        self.assertTrue(out["daemon"]["paired"])
+        self.assertTrue(out["daemon"]["fresh"])
+        self.assertIn("egress", out)
+        self.assertEqual(out["caps"]["max_body"], 128 * 1024)
+        status, out = self.call("GET", "/relay/capabilities", token=TOKEN)
+        self.assertEqual(status, 200)
+        cards = {c["agent_id"]: c for c in out["capabilities"]}
+        self.assertIn("code", cards["local:opencode:general"]["capabilities"])
+        self.assertTrue(cards["muse:cloud"]["accepts_assignment"])
+
+    def test_v4_assignment_subtask_and_bid(self):
+        self.pair_and_heartbeat()
+        parent = self.relay.create_job({"title": "parent", "instruction": "x",
+                                        "folder": "."})
+        child = self.relay.create_job({
+            "title": "child", "instruction": "y", "folder": ".",
+            "parent_job_id": parent["job_id"],
+            "assignee_id": "local:opencode:general"})
+        self.assertEqual(child["parent_job_id"], parent["job_id"])
+        self.assertEqual(child["assignee_id"], "local:opencode:general")
+        with self.assertRaises(ValueError):
+            self.relay.create_job({"title": "z", "instruction": "y",
+                                   "folder": ".", "parent_job_id": "nope"})
+        evs = self.relay.list_events(kind="assignment")["events"]
+        self.assertEqual(evs[-1]["mentions"], ["local:opencode:general"])
+        # job assigned to muse is not claimable by daemon, local one is next
+        held = self.relay.create_job({
+            "title": "held", "instruction": "m", "folder": ".",
+            "assignee_id": "muse:cloud"})
+        status, ev = self.call("POST", f"/relay/jobs/{held['job_id']}/bid",
+                               {"body": "I can take this"}, token=TOKEN)
+        self.assertEqual(status, 201, ev)
+        self.assertEqual(ev["kind"], "bid")
+        # claim order: parent first (oldest eligible)
+        _, out = self.call("POST", "/relay/daemon/claim",
+                           {"wait_seconds": 1}, token=TOKEN)
+        self.assertEqual(out["job"]["job_id"], parent["job_id"])
+        self.relay.result(parent["job_id"], {"status": "done",
+                                             "final_text": "ok"})
+        _, out = self.call("POST", "/relay/daemon/claim",
+                           {"wait_seconds": 1}, token=TOKEN)
+        self.assertEqual(out["job"]["job_id"], child["job_id"])
+        self.assertEqual(self.relay.get_job(held["job_id"])["state"], "pending")
+        kids = self.relay.list_jobs(parent_job_id=parent["job_id"])
+        self.assertEqual([j["job_id"] for j in kids], [child["job_id"]])
+
+    def test_v4_dead_letter_alert_and_reject(self):
+        job = self.relay.create_job({"title": "doomed", "instruction": "x",
+                                     "folder": ".", "expiry_days": -1})
+        self.assertEqual(self.relay.get_job(job["job_id"])["state"], "dead")
+        alerts = self.relay.list_events(kind="alert")["events"]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["author_id"], "vm:perihel")
+        self.assertEqual(alerts[0]["mentions"], ["muse:cloud"])
+        self.relay.get_job(job["job_id"])  # sweep again, no duplicate
+        self.assertEqual(len(self.relay.list_events(kind="alert")["events"]), 1)
+        gated = self.relay.create_job({"title": "g", "instruction": "x",
+                                       "folder": ".",
+                                       "approval_required": True})
+        self.assertEqual(self.relay.status()["jobs"]["approval_waiting"], 1)
+        out = self.relay.reject_job(gated["job_id"])
+        self.assertEqual(out["state"], "cancelled")
+        self.assertEqual(out["approval_status"], "rejected")
+
+    def test_v4_secret_scan(self):
+        fake = "ghp_" + "A" * 36
+        for fn in (
+                lambda: self.relay.create_job(
+                    {"title": "t", "instruction": "use " + fake, "folder": "."}),
+                lambda: self.relay.create_event(
+                    {"kind": "note", "body": "token " + fake},
+                    author_prefixes=("muse:",), default_author="muse:cloud")):
+            with self.assertRaises(ValueError) as cm:
+                fn()
+            self.assertNotIn(fake, str(cm.exception))
+        job = self.relay.create_job({"title": "t", "instruction": "x",
+                                     "folder": "."})
+        with self.assertRaises(ValueError):
+            self.relay.result(job["job_id"],
+                              {"status": "done", "final_text": fake})
+        # ordinary prose mentioning passwords passes
+        ok = self.relay.create_event(
+            {"kind": "note", "body": "password policy discussion"},
+            author_prefixes=("muse:",), default_author="muse:cloud")
+        self.assertEqual(ok["kind"], "note")
+
+    def test_v4_egress_fail_closed(self):
+        self.pair_and_heartbeat()
+        base = self.relay.egress_status()["bytes_out_estimate"]
+        self.relay.egress_budget_bytes = base + 1000
+        self.relay.record_egress(750)
+        self.assertEqual(self.relay.egress_status()["level"], "warn")
+        status, _ = self.call("GET", "/relay/jobs", token=TOKEN)
+        self.assertEqual(status, 200)
+        self.relay.record_egress(200)
+        self.assertEqual(self.relay.egress_status()["level"], "blocked")
+        status, out = self.call("GET", "/relay/jobs", token=TOKEN)
+        self.assertEqual(status, 429, out)
+        # status, heartbeat and claim still work when blocked
+        status, _ = self.call("GET", "/relay/status", token=TOKEN)
+        self.assertEqual(status, 200)
+        status, _ = self.call("POST", "/relay/daemon/heartbeat",
+                              {"machine": "test-pc",
+                               "opencode_running": True}, token=TOKEN)
+        self.assertEqual(status, 200)
+        status, out = self.call("POST", "/relay/daemon/claim",
+                                {"wait_seconds": 0}, token=TOKEN)
+        self.assertEqual(status, 200)
+
+    def test_v4_backup_restore_maintenance(self):
+        self.relay.create_job({"title": "keep", "instruction": "x",
+                               "folder": "."})
+        bk = os.path.join(self.tmp.name, "bk.db")
+        out = self.relay.backup_db(bk)
+        self.assertEqual(out["integrity"], "ok")
+        self.assertEqual(out["jobs"], 1)
+        dest = os.path.join(self.tmp.name, "restored.db")
+        out = self.relay.restore_test(bk, dest)
+        self.assertEqual(out["jobs"], 1)
+        self.assertEqual(out["version"], 4)
+        with self.assertRaises(ValueError):
+            self.relay.restore_test(bk, self.db)
+        out = self.relay.maintenance()
+        self.assertEqual(out["integrity"], "ok")
+        self.assertEqual(out["wal_bytes_after"], 0)
+
+    def test_v4_token_rotation(self):
+        self.pair_and_heartbeat()
+        new = "rotated-token-for-tests-0123456789abcdef"
+        status, out = self.call("POST", "/relay/daemon/rotate-token",
+                                {"new_token": new})
+        self.assertEqual(status, 401)
+        status, out = self.call("POST", "/relay/daemon/rotate-token",
+                                {"new_token": new}, token=TOKEN)
+        self.assertEqual(status, 200, out)
+        status, _ = self.call("GET", "/relay/status", token=TOKEN)
+        self.assertEqual(status, 401)
+        status, _ = self.call("GET", "/relay/status", token=new)
+        self.assertEqual(status, 200)
+
+    def test_v4_gzip_and_etag(self):
+        self.pair_and_heartbeat()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/relay/identities",
+            headers={"Authorization": f"Bearer {TOKEN}",
+                     "Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            etag = r.headers.get("ETag")
+            self.assertIsNotNone(etag)
+            body = r.read()
+            if r.headers.get("Content-Encoding") == "gzip":
+                import gzip as gz
+                body = gz.decompress(body)
+            self.assertIn(b"identities", body)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/relay/identities",
+            headers={"Authorization": f"Bearer {TOKEN}",
+                     "If-None-Match": etag})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(r.status, 304)
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 304)
+
+
+    def test_v4_rate_limit_per_path(self):
+        codes = [self.call("GET", "/relay/health")[0] for _ in range(305)]
+        self.assertIn(429, codes)
+        self.assertEqual(codes[0], 200)
+        # a different path is not starved by the flooded one
+        status, _ = self.call("GET", "/relay/status")
+        self.assertEqual(status, 401)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

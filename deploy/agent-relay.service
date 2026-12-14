@@ -9,6 +9,8 @@ WorkingDirectory=/opt/agent-relay
 Environment=RELAY_DB=/opt/agent-relay/relay.db
 Environment=RELAY_HOST=127.0.0.1
 Environment=RELAY_PORT=47120
+Environment=RELAY_EGRESS_BUDGET_BYTES=800000000
+Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 /opt/agent-relay/relay.py serve
 Restart=on-failure
 RestartSec=3
