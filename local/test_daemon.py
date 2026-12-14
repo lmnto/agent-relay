@@ -429,6 +429,22 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(done, 1)
         self.assertGreaterEqual(calls["n"], 3)
 
+    def test_write_job_blocked_by_foreign_claim(self):
+        import claims as clm
+        oc = FakeOpenCode()
+        d = make_daemon(self.tmp, oc=oc)
+        ok, _ = clm.ClaimStore(os.path.join(self.tmp, ".state")).acquire(
+            "proj", "human@telegram")
+        self.assertTrue(ok)
+        env = d.process_one({"job_id": "claimed1", "session_mode": "new",
+                             "conversation_id": "ccl", "folder": "proj",
+                             "type": "code_change", "allow_write": True})
+        self.assertEqual(env["status"], "released")
+        self.assertIn("claim conflict", env["exact_error"])
+        kinds = [c[0] for c in d.relay.calls]
+        self.assertIn("release", kinds)
+        self.assertEqual(oc.admits, [])  # never admitted under a foreign claim
+
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
         self.assertEqual(reg, {"code": "123456",

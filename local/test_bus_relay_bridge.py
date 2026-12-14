@@ -13,6 +13,9 @@ class FakeRelay:
     def list_events(self, since=None, limit=100):
         return [e for e in self.events if since is None or e["seq"] > since][:limit]
 
+    def list_jobs(self, limit=5):
+        return list(getattr(self, "jobs", []))[:limit]
+
     def _call(self, method, path, body, timeout=None):
         self.posts.append((method, path, body))
         return {"event_id": "evt_new", "seq": 100 + len(self.posts)}
@@ -116,6 +119,46 @@ class BridgeTests(unittest.TestCase):
         with open(b.state_path, encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual(saved["relay_since"], 9)
+
+    def test_claim_conflict_told_back_and_dedupes(self):
+        hist = "[30] chat human@telegram (#project:agent-bus): [claim] scope=agent-relay/local\n"
+        relay = FakeRelay([])
+        bus = FakeBus(hist)
+        b = make_bridge(self.tmp, relay, bus)
+        b.state["bus_seq_project"] = 29
+        b.poll_bus_to_relay()  # grants first claim (reply sent), consumes command
+        # second claim, different identity, same scope -> relay conflict event
+        bus.history_text = ("[30] chat human@telegram (#project:agent-bus): [claim] scope=agent-relay/local\n"
+                            "[31] chat opencode@other (#project:agent-bus): [claim] scope=agent-relay/local\n")
+        relay.posts.clear()
+        b.poll_bus_to_relay()
+        conflicts = [p for p in relay.posts if "claim conflict" in p[2].get("body", "")]
+        self.assertTrue(conflicts, relay.posts)
+        replies = " ".join(" ".join(a) for a in bus.sends)
+        self.assertIn("granted", replies)
+        self.assertIn("conflict", replies)
+
+    def test_jobs_announce_and_handoff_dedupe(self):
+        import time as _t
+        relay = FakeRelay([])
+        relay.jobs = [
+            {"job_id": "jobA", "conversation_id": "conv_1", "state": "done",
+             "type": "code_change", "title": "thing",
+             "result": {"author_id": "local:opencode:general", "status": "done",
+                        "final_text": "ok", "files_changed": ["local/x.py"],
+                        "tests_run": [{"name": "t", "result": "pass"}],
+                        "artifact_links": ["local/shot.png"], "next_step": "merge"}},
+        ]
+        bus = FakeBus()
+        b = make_bridge(self.tmp, relay, bus)
+        b._last_jobs_poll = 0
+        n = b.poll_jobs_to_bus(min_interval_s=0)
+        texts = [" ".join(a) for a in bus.sends]
+        self.assertTrue(any("job=jobA conversation=conv_1" in t for t in texts), texts)
+        self.assertTrue(any("[handoff]" in t and "files_changed" in t for t in texts), texts)
+        # replay: no duplicates
+        b._last_jobs_poll = 0
+        self.assertEqual(b.poll_jobs_to_bus(min_interval_s=0), 0)
 
     def test_cursor_persists(self):
         relay = FakeRelay([{"seq": 5, "author_id": "muse:cloud", "kind": "ping", "body": "x"}])

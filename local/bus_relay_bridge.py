@@ -26,8 +26,13 @@ import argparse, json, os, random, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import daemon as dm
+    import claims as clm
 except ImportError:
     from . import daemon as dm
+    from . import claims as clm
+
+PROJECT_ROOM = "#project:agent-bus"
+CLAIM_RE = re.compile(r"^\[(claim|release)\]\s+scope=(\S+)")
 
 RELAY_PREFIX = "[relay->bus]"
 BUS_PREFIX = "[bus->relay]"
@@ -123,14 +128,22 @@ class Bridge:
         self.bus_run = bus_run
         self.room = room
         self.agent = agent
+        self.project_room = PROJECT_ROOM
+        self.claims = clm.ClaimStore(cfg["state_dir"])
+        self._last_jobs_poll = 0.0
         self.state_path = os.path.join(cfg["state_dir"], "bus-relay-bridge.json")
-        self.state = {"relay_since": 0, "bus_seq": 0}
+        self.state = {"relay_since": 0, "bus_seq": 0, "bus_seq_project": None,
+                      "seen_jobs": {}, "handoff_done": []}
         if os.path.exists(self.state_path):
             try:
-                self.state.update(json.load(open(self.state_path, encoding="utf-8")))
+                with open(self.state_path, encoding="utf-8") as f:
+                    self.state.update(json.load(f))
                 seed = False
             except Exception:
                 pass
+        self.state.setdefault("seen_jobs", {})
+        self.state.setdefault("handoff_done", [])
+        self.state.setdefault("bus_seq_project", None)
         if seed:
             self._seed()
 
@@ -146,7 +159,8 @@ class Bridge:
         bridge must identify itself properly before seeding or polling.
         """
         for args in (("register", "--agent", self.agent, "--harness", "relay-bridge"),
-                     ("join", "--room", self.room)):
+                     ("join", "--room", self.room),
+                     ("join", "--room", getattr(self, "project_room", PROJECT_ROOM))):
             try:
                 self.bus_run(*args)
             except Exception as e:
@@ -197,20 +211,123 @@ class Bridge:
             self.save()  # persist even when everything was skipped (loop guard)
         return sent
 
-    def poll_bus_to_relay(self):
-        msgs = parse_bus_history(self.bus_run("history", "--room", self.room))
+    def _claims(self):
+        if getattr(self, "claims", None) is None:
+            self.claims = clm.ClaimStore(self.cfg["state_dir"])
+        return self.claims
+
+    def _handle_claim_command(self, msg, room):
+        """[claim]/[release] scope=X in a bus room. True if consumed."""
+        m = CLAIM_RE.match((msg.get("body") or "").strip())
+        if not m:
+            return False
+        cmd, scope = m.group(1), m.group(2)
+        sender = msg.get("author_id")
+        store = self._claims()
+        if cmd == "claim":
+            ok, detail = store.acquire(scope, sender)
+            if ok:
+                reply = f"[claim] granted scope={clm.normalize_scope(scope)} holder={sender}"
+            else:
+                reply = f"[claim] conflict scope={clm.normalize_scope(scope)}: {detail}"
+                try:  # conflict also visible in relay/project view
+                    self.relay._call("POST", "/relay/events", {
+                        "project_id": "agent-bus", "kind": "message",
+                        "visibility": "project", "mentions": [],
+                        "body": f"[claim] room={room} {detail}"}, timeout=20)
+                except Exception:
+                    pass
+        else:
+            reply = (f"[claim] released scope={clm.normalize_scope(scope)} by={sender}"
+                     if store.release(scope, sender) else
+                     f"[claim] release denied scope={clm.normalize_scope(scope)} (not holder)")
+        self.bus_run("send", "--room", room, "--kind", "chat", "--text", reply[:2000])
+        return True
+
+    def _poll_bus_room(self, room, cursor_key, relay_kind):
+        msgs = parse_bus_history(self.bus_run("history", "--room", room))
+        cursor = self.state.get(cursor_key)
+        if cursor is None:  # first sight: seed to head, forward nothing old
+            self.state[cursor_key] = max([m["seq"] for m in msgs], default=0)
+            self.save()
+            return 0
         sent = 0
         for msg in msgs:
-            if msg["seq"] <= self.state["bus_seq"]:
+            if msg["seq"] <= cursor:
                 continue
-            self.state["bus_seq"] = msg["seq"]
-            body = bus_msg_to_relay_body(msg, self.room)
+            self.state[cursor_key] = msg["seq"]
+            cursor = msg["seq"]
+            if self._handle_claim_command(msg, room):
+                continue
+            body = bus_msg_to_relay_body(msg, room)
             if body is None:
                 continue
+            body["kind"] = relay_kind
             self.relay._call("POST", "/relay/events", body, timeout=20)
             sent += 1
-        if sent:
-            self.save()
+        self.save()
+        return sent
+
+    def poll_bus_to_relay(self):
+        sent = self._poll_bus_room(self.room, "bus_seq", "message")
+        sent += self._poll_bus_room(getattr(self, "project_room", PROJECT_ROOM),
+                                      "bus_seq_project", "ping")
+        return sent
+
+    @staticmethod
+    def build_handoff(job):
+        """Handoff packet: job, conversation, author, files, tests, artifacts,
+        next_step, claim state. Refs only (path/url), never blobs."""
+        res = job.get("result") or {}
+        return {
+            "job_id": job.get("job_id"), "conversation_id": job.get("conversation_id"),
+            "state": job.get("state"), "title": job.get("title"),
+            "author_id": res.get("author_id"), "status": res.get("status"),
+            "final_text": (res.get("final_text") or "")[:2000],
+            "files_changed": (res.get("files_changed") or [])[:50],
+            "tests_run": res.get("tests_run") or [],
+            "artifact_links": (res.get("artifact_links") or [])[:20],
+            "next_step": res.get("next_step"),
+            "claim_state": "checked-before-write (claims.json, bridge-owned leases)",
+        }
+
+    def poll_jobs_to_bus(self, min_interval_s=30):
+        """Announce new relay jobs in the project room (deduped, persisted).
+
+        Jobs endpoint is newest-first with no working since (probed live), so
+        poll limit=5 at most every min_interval_s and dedupe by job_id/state.
+        """
+        now = time.time()
+        if now - getattr(self, "_last_jobs_poll", 0) < min_interval_s:
+            return 0
+        self._last_jobs_poll = now
+        seen = self.state.setdefault("seen_jobs", {})
+        done_handoffs = self.state.setdefault("handoff_done", [])
+        jobs = self.relay.list_jobs(limit=5) or []
+        sent = 0
+        for job in reversed(jobs):
+            jid, state = job.get("job_id"), job.get("state")
+            if not jid:
+                continue
+            if jid not in seen:
+                text = (f"[relay->bus] job={jid} conversation={job.get('conversation_id')} "
+                        f"state={state} type={job.get('type')} title={job.get('title')}")
+                self.bus_run("send", "--room", getattr(self, "project_room", PROJECT_ROOM),
+                             "--kind", "chat", "--text", text[:2000])
+                sent += 1
+            seen[jid] = state
+            if state in ("done", "failed", "dead") and jid not in done_handoffs:
+                packet = json.dumps(self.build_handoff(job), ensure_ascii=False)[:3500]
+                self.bus_run("send", "--room", getattr(self, "project_room", PROJECT_ROOM),
+                             "--kind", "chat", "--text", f"[handoff] job={jid}\n{packet}")
+                done_handoffs.append(jid)
+                sent += 1
+        # cap persisted dedupe sets
+        if len(seen) > 200:
+            for k in list(seen)[:100]:
+                del seen[k]
+        self.state["handoff_done"] = done_handoffs[-200:]
+        self.save()
         return sent
 
     TIERS = (3, 10, 30, 60)
@@ -223,6 +340,7 @@ class Bridge:
             polls += 1
             activity = 0
             for name, fn in (("relay->bus", self.poll_relay_to_bus),
+                             ("jobs->bus", self.poll_jobs_to_bus),
                              ("bus->relay", self.poll_bus_to_relay)):
                 try:
                     n = fn()

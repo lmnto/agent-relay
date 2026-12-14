@@ -30,8 +30,10 @@ from pathlib import Path
 
 try:
     import identities as idm
+    import claims as clm
 except ImportError:  # package import (local.daemon)
     from . import identities as idm
+    from . import claims as clm
 
 ROOT_DEFAULT = r"C:\Users\totot\Documents\antigravity_projects"
 LEASE_SECS = 120
@@ -469,6 +471,14 @@ class Daemon:
             err = f"allow_write=false for write job type {jtype}"
             self.relay.release(job_id, err)
             return {"job_id": job_id, "status": "released", "exact_error": err}
+        if jtype in WRITE_TYPES:
+            # Claim check before edits: bridge-owned scoped leases. A claim
+            # held by another identity is told back explicitly, never overwritten.
+            conflict = clm.ClaimStore(self.cfg["state_dir"]).conflict_for(
+                job.get("folder", "."), "local:opencode:general")
+            if conflict:
+                self.relay.release(job_id, conflict)
+                return {"job_id": job_id, "status": "released", "exact_error": conflict}
         try:
             routed = self.route(job)
             cid, sid, folder_rel = routed["conversation_id"], routed["session_id"], routed["folder_rel"]
