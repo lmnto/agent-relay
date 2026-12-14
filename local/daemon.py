@@ -106,7 +106,8 @@ class ConversationMap:
 def ensure_token(state_dir: str) -> str:
     p = os.path.join(state_dir, "token.txt")
     if os.path.exists(p):
-        return open(p, encoding="utf-8").read().strip()
+        with open(p, encoding="utf-8") as f:
+            return f.read().strip()
     tok = secrets.token_urlsafe(32)
     os.makedirs(state_dir, exist_ok=True)
     with open(p, "w", encoding="utf-8") as f:
@@ -736,7 +737,8 @@ class Daemon:
 
 
 def load_config(path):
-    cfg = json.load(open(path, encoding="utf-8"))
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
     cfg.setdefault("root", ROOT_DEFAULT)
     cfg.setdefault("state_dir", os.path.join(os.path.expanduser("~"), ".agent-relay"))
     return cfg

@@ -15,12 +15,13 @@ the response says so.
 
 Run: python ui_server.py [--port 47121] [--config config.json]
 """
-import argparse, html, json, os, re, subprocess, sys, urllib.request
+import argparse, json, os, subprocess, sys, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import daemon as dm
 import identities as idm
+from bus_relay_bridge import parse_bus_history
 
 LOCAL_EVENTS = []  # in-memory pings when bus unavailable
 
@@ -42,13 +43,9 @@ def bus_history(cfg):
                              errors="replace", timeout=8).stdout
     except Exception:
         return []
-    events = []
-    for line in out.splitlines():
-        m = re.match(r"\[(\d+)\]\s+(\S+)\s+\(([^)]+)\):\s?(.*)", line)
-        if m:
-            events.append({"seq": int(m.group(1)), "author_id": m.group(2),
-                           "kind": "message", "conversation_id": "general",
-                           "body": m.group(4)})
+    events = [{"seq": m["seq"], "author_id": m["author_id"], "kind": "message",
+               "conversation_id": "general", "body": m["body"]}
+              for m in parse_bus_history(out)]
     return events[-40:]
 
 

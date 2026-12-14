@@ -136,7 +136,8 @@ class Bridge:
 
     def save(self):
         os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
-        json.dump(self.state, open(self.state_path, "w", encoding="utf-8"))
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(self.state, f)
 
     def _ensure_bus_identity(self):
         """Register + join so history/send work as the bridge agent.
