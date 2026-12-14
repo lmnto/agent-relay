@@ -158,6 +158,9 @@ class OpenCodeClient:
     def session_active(self):
         return self._api("get", "/api/session/active") or {}
 
+    def session_info(self, session_id):
+        return self._api("get", f"/api/session/{session_id}") or {}
+
 
 # ---------------------------------------------------------------- relay
 class RelayClient:
@@ -464,6 +467,28 @@ class Daemon:
             return None
         return sid in active and active[sid].get("type") == "running"
 
+    def _turn_finished(self, sid, admitted_after_ms):
+        """True only when the session idle timestamp advanced past admission.
+
+        Round-4 root cause: between model steps of a live turn the session
+        can drop out of /api/session/active (or the check can be unknown),
+        so running=False + settle captured interim text. time.idle only
+        advances when a turn actually ends, so it is the reliable gate.
+        Returns None when the client has no session_info (test doubles),
+        False on lookup failure (keep waiting, never guess final).
+        """
+        fn = getattr(self.oc, "session_info", None)
+        if fn is None:
+            return None
+        try:
+            info = fn(sid) or {}
+        except Exception:
+            return False
+        idle = int(((info.get("time") or {}).get("idle", 0)) or 0)
+        if admitted_after_ms:
+            return idle > admitted_after_ms
+        return idle > 0
+
     def wait_for_result(self, job, sid, admission_id, admitted_after_ms=0, conversation_id=None):
         """Wait for the session TURN to finish, then take its LAST assistant text.
 
@@ -507,9 +532,14 @@ class Daemon:
                 if key != stable_key:
                     stable_key = key
                     stable_since = time.time()
-                running = self._session_running(sid)
+                finished = self._turn_finished(sid, admitted_after_ms)
+                if finished is None:
+                    # No session_info on this client (test doubles): fall back
+                    # to running-state + settle.
+                    running = self._session_running(sid)
+                    finished = running is not True
                 settled = (time.time() - stable_since) >= settle
-                if (running is False or running is None) and settled:
+                if finished and settled:
                     final = texts[-1]
                     cid = conversation_id or job.get("conversation_id")
                     env = {"job_id": job["job_id"], "admission_id": admission_id,

@@ -264,7 +264,12 @@ class DaemonTests(unittest.TestCase):
                 self.admits.append((sid, text, adm_id))
                 return {"id": adm_id, "time": {"created": 1000}}
             def session_active(self):
-                return {self.sid: {"type": "running"}} if self.polls < 3 else {}
+                # Round-4 gap: session absent from active map between steps
+                # even though the turn is still running tools.
+                return {}
+            def session_info(self, sid):
+                # idle timestamp stays at the PREVIOUS turn until this turn ends
+                return {"time": {"idle": 500 if self.polls < 3 else 5000}}
             def list_messages(self, sid):
                 self.polls += 1
                 interim = {"type": "assistant", "id": "m1",
