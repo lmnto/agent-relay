@@ -59,5 +59,24 @@ class TelegramMirrorTests(unittest.TestCase):
         self.assertFalse(m2.queue({"type": "done", "event_id": "e1", "title": "x"}))
 
 
+    def test_stage6_all_mirror_types_end_to_end_mock(self):
+        # Mirror-only contract: exactly the six types pass, others drop,
+        # no live sender is ever constructed in tests (mock only).
+        m = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-100, enabled=True)
+        for i, t in enumerate(sorted(tm.MIRROR_TYPES)):
+            self.assertTrue(m.queue({"type": t, "event_id": f"s6-{t}",
+                                     "title": f"{t} event", "text": "body"}), t)
+        for t in ("chat", "presence", "ping", "broadcast", "status"):
+            self.assertFalse(m.queue({"type": t, "event_id": f"s6-drop-{t}", "text": "x"}), t)
+        self.assertEqual(m.flush(now=2000.0), [4242])
+        sent = self.sent[0][1]
+        for t in sorted(tm.MIRROR_TYPES):
+            self.assertIn(f"[{t}]", sent)
+        # restart replay: same ids deduped from persisted seen set
+        m2 = tm.TelegramMirror(self.tmp, send_fn=self._send, chat_id=-100, enabled=True)
+        for t in sorted(tm.MIRROR_TYPES):
+            self.assertFalse(m2.queue({"type": t, "event_id": f"s6-{t}", "title": "dup"}))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
