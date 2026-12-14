@@ -72,3 +72,9 @@ relayctl maintenance
 Status is the one page dashboard: daemon, jobs by state, dead letters,
 egress estimate against the 800 MB budget (warn at 70 percent, bulk reads
 blocked at 90 percent), db and WAL sizes. See PROTOCOL.md, Relay v4.
+
+## Egress and free tier
+
+- Egress and free tier rules: docs/egress-and-free-tier.md
+- Muse VM OpenCode daemon: vm/muse_vm_agent.py
+- Egress: alert thresholds 10..90,95,100 fire once per basis per month; status warn at 70, bulk reads blocked at 90, nonessential POST events/bids blocked (fail closed) at 95.
