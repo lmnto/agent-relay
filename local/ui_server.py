@@ -150,37 +150,47 @@ def identities_view(cfg):
 
 PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<title>agent-relay project view (localhost)</title>
+<title>agent-relay</title>
 <style>
-:root{--ink:#1a1a1a;--mut:#47514b;--line:#cfd6cc;--bg:#f7f6f1;--card:#ffffff}
-body{margin:0;font:15px/1.55 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
-.wrap{display:flex;gap:14px;max-width:1180px;margin:0 auto;padding:14px}
-aside{flex:0 0 260px} main{flex:1;min-width:0}
-h1{font-size:18px;margin:0 0 6px} h2{font-size:14px;margin:14px 0 6px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:10px 0}
-.meta{font-size:12px;color:var(--mut)} .avatar{display:inline-flex;width:28px;height:28px;border-radius:50%;
-color:#fff;align-items:center;justify-content:center;font-weight:700;font-size:11px;vertical-align:middle;margin-right:6px}
-pre{background:#101613;color:#e8f0e9;border-radius:8px;padding:10px;overflow-x:auto}
-code{font-family:ui-monospace,Consolas,monospace;font-size:13px}
-.conv{padding:6px 8px;border-radius:8px} .conv b{color:var(--ink)}
-textarea{width:100%;min-height:52px;border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
-button,select{border:1px solid var(--line);background:#fff;border-radius:8px;padding:7px 12px;cursor:pointer}
-button:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid #2563eb;outline-offset:1px}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#16a34a}
+/* Hallmark · app screen · genre: modern-minimal · shape: app screen · theme: utilitarian · contrast: pass · v2.0.0 */
+:root{--ink:#1a1a1a;--mut:#47514b;--line:#cfd6cc;--bg:#f7f6f1;--surface:#ffffff;--codebg:#101613;--codeink:#e8f0e9;--focus:#2563eb;--font:system-ui,sans-serif;--mono:ui-monospace,Consolas,monospace}
+html,body{overflow-x:clip}
+body{margin:0;font:15px/1.55 var(--font);background:var(--bg);color:var(--ink)}
+.wrap{display:flex;max-width:1180px;margin:0 auto}
+aside{flex:0 0 248px;padding:16px;border-right:1px solid var(--line)}
+main{flex:1;min-width:0;padding:16px}
+h1{font-size:17px;margin:0 0 4px;overflow-wrap:break-word;min-width:0}
+h2{font-size:13px;margin:18px 0 6px;font-weight:600}
 .src{font-size:12px;color:var(--mut)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin:0 0 8px}
+.meta{font-size:12px;color:var(--mut);line-height:1.4}
+.who{display:block;margin-bottom:4px}
+.avatar{display:inline-flex;width:26px;height:26px;border-radius:50%;color:var(--surface);align-items:center;justify-content:center;font-weight:700;font-size:11px;vertical-align:middle;margin-right:6px}
+pre{background:var(--codebg);color:var(--codeink);border-radius:6px;padding:10px;overflow-x:auto}
+code{font-family:var(--mono);font-size:13px}
+.conv{padding:6px 0;border-bottom:1px solid var(--line)} .conv b{color:var(--ink);overflow-wrap:break-word}
+.person{display:flex;align-items:center;gap:6px;padding:4px 0;min-width:0}
+.person .meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+textarea{width:100%;min-height:44px;border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit;background:var(--surface);box-sizing:border-box}
+button,select{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:7px 12px;cursor:pointer;font:inherit}
+button{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+button:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid var(--focus);outline-offset:1px}
+form{display:flex;flex-wrap:wrap;gap:8px;align-items:start;margin-top:12px}
+form textarea{flex:1 1 100%}
+label{font-size:13px;color:var(--mut);align-self:center}
+@media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
 <div class="wrap">
-<aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Projects / conversations</h2><div id="tree"></div>
+<aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Conversations</h2><div id="tree"></div>
 <h2>Identities</h2><div id="idents"></div></aside>
 <main><h1 id="ptitle">agent-bus</h1><div id="thread"></div>
-<form id="compose"><label for="picker">Posting as (manual browser channel)</label>
-<select id="picker"><option value="human:manto" selected>MT Man To (human:manto)</option>
-<option value="computer:manto">MT Man To, this computer</option></select>
-<label for="scope">Scope</label><select id="scope"><option value="conversation">this conversation</option>
-<option value="broadcast">broadcast to project</option></select>
-<textarea id="text" aria-label="Ping text" placeholder="Ping / broadcast — author stamped by channel"></textarea>
-<button type="submit">Send</button></form>
-<div class="meta" id="pingresult"></div></main></div>
+<form id="compose"><label for="picker">From</label>
+<select id="picker"><option value="human:manto" selected>Man To</option>
+<option value="computer:manto">Man To, this computer</option></select>
+<label for="scope">Scope</label><select id="scope"><option value="conversation">Conversation</option>
+<option value="broadcast">Broadcast</option></select>
+<textarea id="text" aria-label="Message" placeholder="Message"></textarea>
+<button type="submit">Send</button><span class="meta" id="pingresult"></span></form></main></div>
 <script>
 "use strict";
 function el(tag, cls, text){var e=document.createElement(tag); if(cls)e.className=cls; if(text!=null)e.textContent=text; return e;}
@@ -196,28 +206,33 @@ function renderMd(container, src){
 }
 async function refresh(){
   var st=await (await fetch("/api/state")).json();
-  document.getElementById("src").textContent="source: "+st.source+" · poll 3s · loopback only";
+  document.getElementById("src").textContent=st.source;
   var tree=document.getElementById("tree"); tree.textContent="";
-  st.projects.forEach(function(p){ tree.appendChild(el("div",null,p.title||p.project_id));
+  st.projects.forEach(function(p){
     (p.conversations||[]).forEach(function(c){ var d=el("div","conv");
-      d.appendChild(el("b",null,c.conversation_id)); d.appendChild(el("div","meta",c.folder+" · "+(c.session_id||"")));
+      d.appendChild(el("b",null,c.title||c.conversation_id));
+      if(c.conversation_id&&c.title!==c.conversation_id) d.appendChild(el("div","meta",c.conversation_id));
+      if(c.folder&&c.folder!==".") d.appendChild(el("div","meta",c.folder));
       tree.appendChild(d); }); });
   var idents=document.getElementById("idents"); idents.textContent="";
-  st.identities.forEach(function(it){ var d=el("div");
-    var a=el("span","avatar",it.symbol); a.style.background=it.color||"#64748b"; d.appendChild(a);
-    d.appendChild(el("span",null,it.display_name+" · "+it.agent_id+" · "+it.presence)); idents.appendChild(d); });
+  st.identities.forEach(function(it){ var d=el("div","person");
+    var a=el("span","avatar",it.symbol); a.style.background=it.color||"var(--mut)"; d.appendChild(a);
+    var t=el("span","meta",it.display_name); t.title=it.agent_id+" "+(it.presence||""); d.appendChild(t); idents.appendChild(d); });
   var th=document.getElementById("thread"); th.textContent="";
+  var byId={}; st.identities.forEach(function(x){byId[x.agent_id]=x;});
   st.events.forEach(function(ev){ var card=el("div","card");
-    var byId={}; st.identities.forEach(function(x){byId[x.agent_id]=x;});
-    var it=byId[ev.author_id]; var av=el("span","avatar",it?it.symbol:"?"); av.style.background=it?it.color:"#64748b";
-    card.appendChild(av); card.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" · "+ev.author_id+" · conv "+(ev.conversation_id||"general")));
-    var body=el("div"); renderMd(body, ev.body||ev.final_text||""); card.appendChild(body); th.appendChild(card); });
+    var it=byId[ev.author_id]; var av=el("span","avatar",it?it.symbol:"?"); av.style.background=it&&it.color?it.color:"var(--mut)";
+    var who=el("span","who"); who.appendChild(av);
+    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id)); card.appendChild(who);
+    var txt=ev.body||ev.final_text||"";
+    try{var p=JSON.parse(txt); if(p&&p.final_text) txt=p.final_text;}catch(e){}
+    var body=el("div"); renderMd(body, txt); card.appendChild(body); th.appendChild(card); });
 }
 document.getElementById("compose").addEventListener("submit", async function(e){ e.preventDefault();
   var body={author_id:document.getElementById("picker").value, scope:document.getElementById("scope").value,
             text:document.getElementById("text").value};
   var r=await (await fetch("/api/ping",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
-  document.getElementById("pingresult").textContent=JSON.stringify(r); refresh(); });
+  document.getElementById("pingresult").textContent=r.ok?r.delivered_via||"sent":(r.error||"failed"); refresh(); });
 refresh(); setInterval(refresh,3000);
 </script></body></html>"""
 
