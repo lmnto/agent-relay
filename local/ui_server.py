@@ -25,11 +25,48 @@ from bus_relay_bridge import parse_bus_history
 
 LOCAL_EVENTS = []  # in-memory pings when bus unavailable
 
+_RELAY_CLIENT = None
+_EVENT_CURSOR = 0
+_EVENT_CACHE = []
+
+
+def relay_client(cfg):
+    """One cached client per process so ETag state survives across polls."""
+    global _RELAY_CLIENT
+    if _RELAY_CLIENT is None:
+        tok = dm.ensure_token(cfg["state_dir"])
+        _RELAY_CLIENT = dm.RelayClient(cfg["relay_base_url"], tok)
+    return _RELAY_CLIENT
+
 
 def relay_try(cfg, path):
-    tok = dm.ensure_token(cfg["state_dir"])
-    r = dm.RelayClient(cfg["relay_base_url"], tok)
-    return r._call("GET", path, timeout=4)
+    return relay_client(cfg)._call("GET", path, timeout=4)
+
+
+def fetch_events_incremental(cfg):
+    """Events via since cursor (limit 50, ETag/304 inside RelayClient).
+
+    Merges into the in-process cache; cursor advances only on success.
+    410 CursorTooOld -> one explicit resync from 0, rarely. Returns cache copy.
+    """
+    global _EVENT_CURSOR, _EVENT_CACHE
+    try:
+        evs = relay_client(cfg).list_events(since=_EVENT_CURSOR, limit=50) or []
+    except dm.CursorTooOld:
+        _EVENT_CURSOR = 0
+        _EVENT_CACHE = []
+        evs = relay_client(cfg).list_events(since=0, limit=50) or []
+    for e in evs:
+        _EVENT_CURSOR = max(_EVENT_CURSOR, int(e.get("seq") or 0))
+    if evs:
+        seen = {e.get("seq") for e in _EVENT_CACHE}
+        _EVENT_CACHE = [e for e in _EVENT_CACHE]
+        for e in evs:
+            if e.get("seq") not in seen:
+                _EVENT_CACHE.append(e)
+                seen.add(e.get("seq"))
+        _EVENT_CACHE = _EVENT_CACHE[-80:]
+    return list(_EVENT_CACHE)
 
 
 def bus_history(cfg):
@@ -83,10 +120,9 @@ def collect_state(cfg):
                 norm.append(c)
             p["conversations"] = norm
         try:
-            ev = relay_try(cfg, "/relay/events?limit=50")
-            events = ev.get("events") or ev.get("data") or []
+            events = fetch_events_incremental(cfg)
         except Exception:
-            events = []
+            events = list(_EVENT_CACHE)
         # Job input/output as events, so the view shows Muse instruction ->
         # local result even where no explicit event was emitted.
         try:
@@ -336,7 +372,8 @@ class Handler(BaseHTTPRequestHandler):
         path = os.path.realpath(os.path.join(base, rel))
         if not path.startswith(base + os.sep) or not os.path.isfile(path):
             return self._json({"ok": False, "error": "not found"}, 404)
-        data = open(path, "rb").read()
+        with open(path, "rb") as f:
+            data = f.read()
         self.send_response(200)
         self.send_header("Content-Type", exts[ext])
         self.send_header("Content-Length", str(len(data)))

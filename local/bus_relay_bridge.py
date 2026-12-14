@@ -21,7 +21,7 @@ Run:
   python3 local/bus_relay_bridge.py --config local/config.json \
       [--room '#muse:verify'] [--bus-agent relaybridge@bus] [--once]
 """
-import argparse, json, os, re, subprocess, sys, time
+import argparse, json, os, random, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -156,9 +156,15 @@ class Bridge:
         """First run: jump cursors to current heads; bridge only new traffic."""
         self._ensure_bus_identity()
         try:
-            evs = self.relay.list_events(limit=200) or []
-            if evs:
-                self.state["relay_since"] = max(e.get("seq", 0) for e in evs)
+            cursor = 0
+            for _ in range(20):  # page 50 at a time to the real head
+                evs = self.relay.list_events(since=cursor, limit=50) or []
+                if not evs:
+                    break
+                cursor = max(e.get("seq", 0) for e in evs)
+                if len(evs) < 50:
+                    break
+            self.state["relay_since"] = cursor
         except Exception as e:
             log(f"seed relay cursor failed: {e}")
         try:
@@ -172,15 +178,23 @@ class Bridge:
 
     def poll_relay_to_bus(self):
         sent = 0
-        for ev in self.relay.list_events(since=self.state["relay_since"], limit=200) or []:
+        before = self.state["relay_since"]
+        try:
+            evs = self.relay.list_events(since=before, limit=50) or []
+        except dm.CursorTooOld:
+            self.state["relay_since"] = 0  # rare explicit resync; next poll pages from 0
+            self.save()
+            log("relay cursor too old (410): reset to 0 for resync")
+            return 0
+        for ev in evs:
             self.state["relay_since"] = max(self.state["relay_since"], ev.get("seq", 0))
             text = relay_event_to_bus_text(ev)
             if text is None:
                 continue
             self.bus_run("send", "--room", self.room, "--kind", "chat", "--text", text[:4000])
             sent += 1
-        if sent:
-            self.save()
+        if self.state["relay_since"] != before:
+            self.save()  # persist even when everything was skipped (loop guard)
         return sent
 
     def poll_bus_to_relay(self):
@@ -199,21 +213,28 @@ class Bridge:
             self.save()
         return sent
 
+    TIERS = (3, 10, 30, 60)
+
     def run_forever(self, poll_seconds=3, max_polls=None):
         self._ensure_bus_identity()
         polls = 0
+        tier = 0
         while max_polls is None or polls < max_polls:
             polls += 1
+            activity = 0
             for name, fn in (("relay->bus", self.poll_relay_to_bus),
                              ("bus->relay", self.poll_bus_to_relay)):
                 try:
                     n = fn()
+                    activity += n
                     if n:
                         log(f"{name} forwarded {n}")
                 except Exception as e:
                     log(f"{name} error (retrying): {str(e)[:200]}")
+            tier = 0 if activity else min(tier + 1, len(self.TIERS) - 1)
             if max_polls is None or polls < max_polls:
-                time.sleep(poll_seconds)
+                # poll_seconds kept for CLI compat; schedule is adaptive tiers.
+                time.sleep(self.TIERS[tier] + random.uniform(0, 1))  # jitter
         return polls
 
 

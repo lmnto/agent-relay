@@ -25,7 +25,7 @@ Contract (Muse / Man To, 13 Dec 23:35 HKT):
 Transport (RelayClient / OpenCodeClient) is injected, so unit tests run
 fully in-process: no ports, no network.
 """
-import hashlib, json, os, re, secrets, shutil, subprocess, time, urllib.request, uuid
+import gzip, hashlib, json, os, re, secrets, shutil, subprocess, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 try:
@@ -40,6 +40,10 @@ EXEC_TIMEOUT_SECS = 900
 
 class JobError(Exception):
     pass
+
+
+class CursorTooOld(Exception):
+    """Relay answered 410 for an events ?since= cursor; caller must resync."""
 
 
 # ---------------------------------------------------------------- folders
@@ -171,15 +175,31 @@ class RelayClient:
         self.base = base_url.rstrip("/")
         self.token = token
         self._open = opener or urllib.request.urlopen
+        self._events_etag = None
+        self._events_etag_path = None
+        self.stats = {"notes": []}  # per-request log entries for egress audits
+
+    def _headers(self, extra=None):
+        h = {"Authorization": f"Bearer {self.token}",
+             "Content-Type": "application/json",
+             "Accept-Encoding": "gzip"}
+        if extra:
+            h.update(extra)
+        return h
+
+    @staticmethod
+    def _decode(r, raw):
+        if (r.headers.get("Content-Encoding") or "").lower() == "gzip" and raw:
+            raw = gzip.decompress(raw)
+        return raw.decode("utf-8", "replace")
 
     def _call(self, method, path, body=None, timeout=40):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(
-            self.base + path, data=data, method=method,
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Content-Type": "application/json"})
+            self.base + path, data=data, method=method, headers=self._headers())
         with self._open(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8", "replace")
+            raw = self._decode(r, r.read())
+            self.stats["notes"].append((method, path.split("?")[0], r.status, len(raw)))
             return json.loads(raw) if raw else {}
 
     def register_pairing(self, code, machine=""):
@@ -210,10 +230,37 @@ class RelayClient:
         q = f"?limit={limit}" + (f"&state={state}" if state else "")
         return self._call("GET", f"/relay/jobs{q}").get("jobs") or []
 
-    def list_events(self, since=None, limit=100):
-        """Relay v3 event stream (Phase A explicit result path)."""
+    def list_events(self, since=None, limit=50):
+        """Incremental event poll: since cursor + ETag/304 + gzip.
+
+        Returns only events after `since`. Repeating the same query with the
+        stored ETag yields 304 -> [] (no change, no re-render upstream).
+        410 raises CursorTooOld so callers resync from 0 explicitly.
+        """
+        limit = min(int(limit), 50)
         q = f"?limit={limit}" + (f"&since={since}" if since is not None else "")
-        return self._call("GET", f"/relay/events{q}").get("events") or []
+        path = f"/relay/events{q}"
+        headers = {}
+        if self._events_etag and self._events_etag_path == path:
+            headers["If-None-Match"] = self._events_etag
+        req = urllib.request.Request(self.base + path, method="GET",
+                                     headers=self._headers(headers))
+        try:
+            with self._open(req, timeout=15) as r:
+                raw = self._decode(r, r.read())
+                self.stats["notes"].append(("GET", "/relay/events", r.status, len(raw)))
+                etag = r.headers.get("ETag")
+                if etag:
+                    self._events_etag, self._events_etag_path = etag, path
+                return json.loads(raw).get("events") or [] if raw else []
+        except urllib.error.HTTPError as e:
+            self.stats["notes"].append(("GET", "/relay/events", e.code, 0))
+            if e.code == 304:
+                return []
+            if e.code == 410:
+                self._events_etag = self._events_etag_path = None
+                raise CursorTooOld(f"events cursor too old (since={since})")
+            raise
 
     def release(self, job_id, error):
         return self._call("POST", f"/relay/jobs/{job_id}/release",
@@ -227,6 +274,7 @@ class Daemon:
         self.relay = relay
         self.oc = opencode
         self.conversations = ConversationMap(config["state_dir"])
+        self._event_cursor = 0  # incremental events poll; survives across jobs in-process
 
     def resolve_target(self, job):
         root = self.cfg.get("root", ROOT_DEFAULT)
@@ -581,21 +629,32 @@ class Daemon:
         list_events = getattr(self.relay, "list_events", None)
         if list_events is None:
             return None
-        try:
-            events = list_events(limit=200) or []
-            for e in events:
-                if e.get("kind") != "output" or e.get("job_id") != job_id:
-                    continue
-                body = e.get("body")
-                if isinstance(body, str):
-                    try:
-                        body = json.loads(body)
-                    except Exception:
+        # Incremental only: since=cursor, limit=50/page, <=3 pages per poll.
+        # ETag/304 handled inside RelayClient.list_events (304 -> []).
+        for _page in range(3):
+            try:
+                events = list_events(since=self._event_cursor, limit=50) or []
+                if not events:
+                    return None
+                for e in events:
+                    self._event_cursor = max(self._event_cursor, int(e.get("seq") or 0))
+                    if e.get("kind") != "output" or e.get("job_id") != job_id:
                         continue
-                if isinstance(body, dict) and body.get("final_text"):
-                    return body
-        except Exception:
-            return None
+                    body = e.get("body")
+                    if isinstance(body, str):
+                        try:
+                            body = json.loads(body)
+                        except Exception:
+                            continue
+                    if isinstance(body, dict) and body.get("final_text"):
+                        return body
+                if len(events) < 50:
+                    return None
+            except CursorTooOld:
+                self._event_cursor = 0  # rare explicit resync, next polls catch up
+                return None
+            except Exception:
+                return None
         return None
 
     def _normalize_envelope(self, raw, job, sid, admission_id, conversation_id):

@@ -105,6 +105,18 @@ class BridgeTests(unittest.TestCase):
             polls = b.run_forever(poll_seconds=0, max_polls=2)
         self.assertEqual(polls, 2)  # survived; relay->bus kept failing softly
 
+    def test_cursor_persists_even_when_all_skipped(self):
+        # Egress fix: cursor must persist even if every event was loop-guarded,
+        # otherwise a restart re-downloads the same page forever.
+        relay = FakeRelay([{"seq": 9, "author_id": "local:opencode:general",
+                            "kind": "output", "body": "mine"}])
+        bus = FakeBus()
+        b = make_bridge(self.tmp, relay, bus)
+        self.assertEqual(b.poll_relay_to_bus(), 0)
+        with open(b.state_path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["relay_since"], 9)
+
     def test_cursor_persists(self):
         relay = FakeRelay([{"seq": 5, "author_id": "muse:cloud", "kind": "ping", "body": "x"}])
         b = make_bridge(self.tmp, relay, FakeBus())
