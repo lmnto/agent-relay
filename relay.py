@@ -30,7 +30,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = 4
+VERSION = 5
 DEFAULT_PROJECT_ID = "agent-bus"
 PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EVENT_KINDS = {"ping", "broadcast", "message", "prompt", "output", "tool",
@@ -94,6 +94,23 @@ def sha(text):
 
 def deterministic_admission_id(job_id):
     return "adm_" + sha("agent-relay:" + job_id)[:24]
+
+
+def daemon_namespace_prefix(agent_id):
+    """Namespace a daemon may speak/register as, or None if unknown."""
+    aid = str(agent_id or "")
+    if aid.startswith("muse:vm:"):
+        return "muse:vm:"
+    if aid.startswith("local:"):
+        return "local:"
+    if aid.startswith("vm:"):
+        return "vm:"
+    return None
+
+
+def daemon_author_prefixes(agent_id):
+    prefix = daemon_namespace_prefix(agent_id)
+    return (prefix,) if prefix else (str(agent_id or ""),)
 
 
 SECRET_PATTERNS = [
@@ -220,6 +237,13 @@ class Relay:
                     last_heartbeat REAL,
                     paired_at REAL
                 );
+                CREATE TABLE IF NOT EXISTS daemon_tokens (
+                    agent_id TEXT PRIMARY KEY,
+                    token_hash TEXT,
+                    machine TEXT,
+                    paired_at REAL,
+                    last_heartbeat REAL
+                );
                 CREATE TABLE IF NOT EXISTS daemon_conversations (
                     conversation_id TEXT PRIMARY KEY,
                     session_id TEXT,
@@ -292,6 +316,21 @@ class Relay:
                       "ON jobs (project_id, seq)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_conversation_seq "
                       "ON jobs (conversation_id, seq)")
+            # v5: seed the local daemon into daemon_tokens from the legacy
+            # single-token row, without disturbing the legacy row itself.
+            legacy = c.execute(
+                "SELECT token_hash, machine, paired_at, last_heartbeat "
+                "FROM daemon WHERE id=1").fetchone()
+            has_local = c.execute(
+                "SELECT 1 FROM daemon_tokens "
+                "WHERE agent_id='local:opencode:general'").fetchone()
+            if legacy and legacy["token_hash"] and not has_local:
+                c.execute(
+                    """INSERT INTO daemon_tokens
+                       (agent_id, token_hash, machine, paired_at, last_heartbeat)
+                       VALUES ('local:opencode:general',?,?,?,?)""",
+                    (legacy["token_hash"], legacy["machine"],
+                     legacy["paired_at"], legacy["last_heartbeat"]))
             t = now()
             for seed in SEED_IDENTITIES:
                 c.execute(
@@ -845,7 +884,8 @@ class Relay:
                        "last_heartbeat": daemon["last_heartbeat"],
                        "busy": bool(daemon["busy"]),
                        "opencode_running": bool(daemon["opencode_running"]),
-                       "known_conversations": len(daemon["known_conversations"])},
+                       "known_conversations": len(daemon["known_conversations"]),
+                       "daemons": daemon.get("daemons", [])},
             "jobs": {"by_state": states, "pending": states.get("pending", 0),
                      "dead": states.get("dead", 0),
                      "approval_waiting": approval_waiting,
@@ -925,17 +965,43 @@ class Relay:
                 "wal_bytes_before": before["-wal"],
                 "wal_bytes_after": after["-wal"]}
 
-    def rotate_token(self, new_token):
-        """Daemon-authenticated rotation: old token stops working at once."""
+    def rotate_token(self, new_token, daemon_agent=None, agent_id=None):
+        """Daemon-authenticated rotation: old token stops working at once.
+
+        Only the calling daemon's token rotates; a local rotation also
+        updates the legacy row so check_daemon_token stays consistent.
+        """
         if not new_token or len(new_token) < 32:
             raise ValueError("new token of at least 32 chars required")
+        agent = str(daemon_agent or agent_id or "local:opencode:general")
+        digest = sha(new_token)
         with self.lock, self._conn() as c:
-            row = c.execute("SELECT token_hash FROM daemon WHERE id=1").fetchone()
-            if not row or not row["token_hash"]:
+            token_row = c.execute(
+                "SELECT token_hash FROM daemon_tokens WHERE agent_id=?",
+                (agent,)).fetchone()
+            legacy = c.execute(
+                "SELECT token_hash FROM daemon WHERE id=1").fetchone()
+            is_local = agent.startswith("local:")
+            if token_row and token_row["token_hash"]:
+                c.execute(
+                    "UPDATE daemon_tokens SET token_hash=? WHERE agent_id=?",
+                    (digest, agent))
+                if is_local:
+                    c.execute("UPDATE daemon SET token_hash=? WHERE id=1",
+                              (digest,))
+            elif is_local and legacy and legacy["token_hash"]:
+                c.execute("UPDATE daemon SET token_hash=? WHERE id=1",
+                          (digest,))
+                c.execute(
+                    """INSERT INTO daemon_tokens
+                       (agent_id, token_hash, machine, paired_at, last_heartbeat)
+                       VALUES (?,?,NULL,NULL,NULL)
+                       ON CONFLICT(agent_id) DO UPDATE SET
+                       token_hash=excluded.token_hash""",
+                    (agent, digest))
+            else:
                 raise PermissionError("daemon not paired")
-            c.execute("UPDATE daemon SET token_hash=? WHERE id=1",
-                      (sha(new_token),))
-        return {"rotated": True}
+        return {"rotated": True, "agent_id": agent}
 
     def approve_job(self, job_id):
         with self.lock, self._conn() as c:
@@ -985,10 +1051,21 @@ class Relay:
                 (sha(code), t + ttl_minutes * 60, t))
         return code, t + ttl_minutes * 60
 
-    def pair(self, code, token, machine):
+    def pair(self, code, token, machine, agent_id="local:opencode:general"):
         if not code or not token or len(token) < 32:
             raise ValueError("code and a daemon token of at least 32 chars required")
+        agent_id = str(agent_id or "local:opencode:general").strip()
+        if not AGENT_ID_RE.fullmatch(agent_id) \
+                or agent_id == "muse:cloud" \
+                or agent_id.startswith("human:") \
+                or not (agent_id.startswith("local:")
+                        or agent_id.startswith("muse:vm:")
+                        or agent_id.startswith("vm:")):
+            raise ValueError(
+                "agent_id must start with local:, muse:vm:, or vm: "
+                "and must not be human:* or muse:cloud")
         t = now()
+        digest = sha(token)
         with self.lock, self._conn() as c:
             row = c.execute(
                 "SELECT * FROM pairing WHERE code_hash=?", (sha(code.strip().upper()),)).fetchone()
@@ -996,99 +1073,163 @@ class Relay:
                 raise PermissionError("pairing code invalid, used, or expired")
             c.execute("UPDATE pairing SET used=1 WHERE code_hash=?", (row["code_hash"],))
             c.execute(
-                """UPDATE daemon SET token_hash=?, machine=?, paired_at=? WHERE id=1""",
-                (sha(token), machine, t))
-        return {"paired": True, "machine": machine}
+                """INSERT INTO daemon_tokens
+                   (agent_id, token_hash, machine, paired_at, last_heartbeat)
+                   VALUES (?,?,?,?,NULL)
+                   ON CONFLICT(agent_id) DO UPDATE SET
+                   token_hash=excluded.token_hash, machine=excluded.machine,
+                   paired_at=excluded.paired_at""",
+                (agent_id, digest, machine, t))
+            if agent_id.startswith("local:"):
+                c.execute(
+                    """UPDATE daemon SET token_hash=?, machine=?, paired_at=? WHERE id=1""",
+                    (digest, machine, t))
+        return {"paired": True, "machine": machine, "agent_id": agent_id}
 
     def check_daemon_token(self, token):
-        if not token:
-            return False
-        with self._conn() as c:
-            row = c.execute("SELECT token_hash FROM daemon WHERE id=1").fetchone()
-        if not row or not row["token_hash"]:
-            return False
-        return hmac.compare_digest(row["token_hash"], sha(token))
+        """Return the daemon agent_id for a valid token, else None.
 
-    def heartbeat(self, spec):
+        Truthiness-compatible with the old boolean check. daemon_tokens
+        rows win; the legacy single-token row maps to the local daemon.
+        """
+        if not token:
+            return None
+        digest = sha(token)
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT agent_id, token_hash FROM daemon_tokens "
+                "WHERE token_hash IS NOT NULL").fetchall()
+            for row in rows:
+                if hmac.compare_digest(row["token_hash"], digest):
+                    return row["agent_id"]
+            row = c.execute("SELECT token_hash FROM daemon WHERE id=1").fetchone()
+        if row and row["token_hash"] \
+                and hmac.compare_digest(row["token_hash"], digest):
+            return "local:opencode:general"
+        return None
+
+    def heartbeat(self, spec, daemon_agent="local:opencode:general"):
+        daemon_agent = str(daemon_agent or "local:opencode:general")
+        prefix = daemon_namespace_prefix(daemon_agent)
+        is_local = daemon_agent.startswith("local:")
         t = now()
         with self.lock, self._conn() as c:
             c.execute(
-                """UPDATE daemon SET machine=COALESCE(?,machine),
-                   opencode_running=?, general_session_id=?, general_folder=?,
-                   busy=?, last_heartbeat=? WHERE id=1""",
-                (spec.get("machine"), int(bool(spec.get("opencode_running"))),
-                 spec.get("general_session_id"), spec.get("general_folder"),
-                 int(bool(spec.get("busy"))), t))
+                """UPDATE daemon_tokens SET last_heartbeat=?
+                   WHERE agent_id=?""", (t, daemon_agent))
+            if is_local:
+                c.execute(
+                    """UPDATE daemon SET machine=COALESCE(?,machine),
+                       opencode_running=?, general_session_id=?, general_folder=?,
+                       busy=?, last_heartbeat=? WHERE id=1""",
+                    (spec.get("machine"), int(bool(spec.get("opencode_running"))),
+                     spec.get("general_session_id"), spec.get("general_folder"),
+                     int(bool(spec.get("busy"))), t))
             # lease heartbeat: extend active jobs while daemon is alive
             c.execute(
                 """UPDATE jobs SET lease_expires_at=?, updated_at=?
                    WHERE state IN ('claimed','admitted','working')""",
                 (t + LEASE_SECONDS, t))
             known = spec.get("known_conversations") or []
-            for k in known:
-                cid = k.get("conversation_id")
-                if not cid:
-                    continue
-                c.execute(
-                    """INSERT INTO daemon_conversations
-                       (conversation_id, session_id, folder, title, last_used)
-                       VALUES (?,?,?,?,?)
-                       ON CONFLICT(conversation_id) DO UPDATE SET
-                       session_id=excluded.session_id, folder=excluded.folder,
-                       title=excluded.title, last_used=excluded.last_used""",
-                    (cid, k.get("session_id"), k.get("folder"), k.get("title"),
-                     k.get("last_used") or t))
+            if is_local:
+                for k in known:
+                    cid = k.get("conversation_id")
+                    if not cid:
+                        continue
+                    c.execute(
+                        """INSERT INTO daemon_conversations
+                           (conversation_id, session_id, folder, title, last_used)
+                           VALUES (?,?,?,?,?)
+                           ON CONFLICT(conversation_id) DO UPDATE SET
+                           session_id=excluded.session_id, folder=excluded.folder,
+                           title=excluded.title, last_used=excluded.last_used""",
+                        (cid, k.get("session_id"), k.get("folder"), k.get("title"),
+                         k.get("last_used") or t))
             pending = c.execute(
                 "SELECT COUNT(*) n FROM jobs WHERE state='pending'").fetchone()["n"]
-            # identity registry: daemon may only register local:* identities,
-            # never human or muse identities. Author is stamped by channel.
+            # Identity registry: a daemon may only register identities in
+            # its own namespace (local:* / muse:vm:* / vm:*), never human:*
+            # or muse:cloud. Author is stamped by channel. Trust is capped
+            # at trusted-agent (owner is downgraded).
             upserted, rejected = [], []
             presence = "offline"
             if spec.get("opencode_running"):
                 presence = "busy" if spec.get("busy") else "idle"
-            general = self.get_identity("local:opencode:general") or {}
-            try:
-                self.upsert_identity({
-                    "agent_id": "local:opencode:general",
-                    "display_name": general.get("display_name", "OpenCode general"),
-                    "kind": "agent", "symbol": general.get("symbol", "OC"),
-                    "avatar_seed": "local:opencode:general",
-                    "color": general.get("color", "#059669"),
-                    "harness": "opencode",
-                    "device": spec.get("machine") or general.get("device"),
-                    "trust": "trusted-agent",
-                    "capabilities": general.get("capabilities", []),
-                    "presence": presence}, conn=c)
-                upserted.append("local:opencode:general")
-            except ValueError as e:
-                rejected.append(str(e))
-            for k in known:
-                cid = k.get("conversation_id")
-                if not cid:
-                    continue
-                aid = f"local:opencode:{cid}"
+            if is_local:
+                general = self.get_identity("local:opencode:general") or {}
                 try:
                     self.upsert_identity({
-                        "agent_id": aid,
-                        "display_name": k.get("title") or cid,
-                        "kind": "conversation", "symbol": "OC",
-                        "avatar_seed": aid, "color": "#059669",
-                        "parent_id": "local:opencode:general",
+                        "agent_id": "local:opencode:general",
+                        "display_name": general.get("display_name", "OpenCode general"),
+                        "kind": "agent", "symbol": general.get("symbol", "OC"),
+                        "avatar_seed": "local:opencode:general",
+                        "color": general.get("color", "#059669"),
                         "harness": "opencode",
-                        "device": spec.get("machine"),
+                        "device": spec.get("machine") or general.get("device"),
                         "trust": "trusted-agent",
-                        "capabilities": ["code", "build", "test"],
+                        "capabilities": general.get("capabilities", []),
                         "presence": presence}, conn=c)
-                    upserted.append(aid)
+                    upserted.append("local:opencode:general")
+                except ValueError as e:
+                    rejected.append(str(e))
+                for k in known:
+                    cid = k.get("conversation_id")
+                    if not cid:
+                        continue
+                    aid = f"local:opencode:{cid}"
+                    try:
+                        self.upsert_identity({
+                            "agent_id": aid,
+                            "display_name": k.get("title") or cid,
+                            "kind": "conversation", "symbol": "OC",
+                            "avatar_seed": aid, "color": "#059669",
+                            "parent_id": "local:opencode:general",
+                            "harness": "opencode",
+                            "device": spec.get("machine"),
+                            "trust": "trusted-agent",
+                            "capabilities": ["code", "build", "test"],
+                            "presence": presence}, conn=c)
+                        upserted.append(aid)
+                    except ValueError as e:
+                        rejected.append(str(e))
+            else:
+                # Non-local daemon: register its own identity presence.
+                # display_name etc. are optional in spec.identity.
+                raw = spec.get("identity")
+                raw = dict(raw) if isinstance(raw, dict) else {}
+                existing = self.get_identity(daemon_agent) or {}
+                merged = {}
+                for key in ("display_name", "kind", "symbol", "avatar_seed",
+                            "color", "parent_id", "harness", "device",
+                            "trust", "capabilities"):
+                    if existing.get(key) is not None:
+                        merged[key] = existing.get(key)
+                for key, val in raw.items():
+                    if val is not None:
+                        merged[key] = val
+                merged["agent_id"] = daemon_agent
+                merged.setdefault("kind", "agent")
+                if merged.get("trust") in (None, "owner"):
+                    merged["trust"] = "trusted-agent"
+                if not merged.get("device"):
+                    merged["device"] = spec.get("machine")
+                if not raw.get("presence"):
+                    merged["presence"] = presence
+                merged.pop("avatar", None)
+                merged.pop("last_seen", None)
+                try:
+                    self.upsert_identity(merged, conn=c)
+                    upserted.append(daemon_agent)
                 except ValueError as e:
                     rejected.append(str(e))
             for ident in spec.get("identities") or []:
                 aid = str((ident or {}).get("agent_id") or "")
-                if not aid.startswith("local:"):
+                if prefix is None or not aid.startswith(prefix) \
+                        or aid == "muse:cloud" or aid.startswith("human:"):
                     rejected.append(f"daemon may not register identity: {aid}")
                     continue
                 try:
-                    # daemon-registered locals are capped at trusted-agent
+                    # daemon-registered identities capped at trusted-agent
                     spec_i = dict(ident)
                     if spec_i.get("trust") == "owner":
                         spec_i["trust"] = "trusted-agent"
@@ -1105,7 +1246,9 @@ class Relay:
         return {"ok": True, "version": VERSION, "server_time": iso(t),
                 "pending": pending,
                 "lease_seconds": LEASE_SECONDS,
-                "identities_upserted": upserted,
+                "daemon_agent": daemon_agent,
+                "agent_id": daemon_agent,
+                "identities_upserted": list(dict.fromkeys(upserted)),
                 "identities_rejected": rejected}
 
     def daemon_status(self):
@@ -1113,6 +1256,9 @@ class Relay:
             row = dict(c.execute("SELECT * FROM daemon WHERE id=1").fetchone())
             convs = [dict(r) for r in c.execute(
                 "SELECT * FROM daemon_conversations ORDER BY last_used DESC").fetchall()]
+            daemons = [dict(r) for r in c.execute(
+                "SELECT agent_id, machine, paired_at, last_heartbeat "
+                "FROM daemon_tokens ORDER BY agent_id").fetchall()]
         row.pop("token_hash", None)
         row["paired"] = bool(row.get("paired_at"))
         row["last_heartbeat"] = iso(row["last_heartbeat"])
@@ -1120,29 +1266,53 @@ class Relay:
         for cv in convs:
             cv["last_used"] = iso(cv["last_used"])
         row["known_conversations"] = convs
+        for d in daemons:
+            d["paired_at"] = iso(d["paired_at"])
+            d["last_heartbeat"] = iso(d["last_heartbeat"])
+            d["paired"] = bool(d["paired_at"])
+        row["daemons"] = daemons
         return row
 
-    def heartbeat_fresh(self):
+    def heartbeat_fresh(self, agent_id=None):
+        """Fresh if the legacy daemon heartbeat is fresh, or (v5) the
+        named daemon's daemon_tokens heartbeat is fresh."""
+        t = now()
         with self._conn() as c:
+            if agent_id:
+                row = c.execute(
+                    "SELECT last_heartbeat FROM daemon_tokens WHERE agent_id=?",
+                    (agent_id,)).fetchone()
+                if row and row["last_heartbeat"] \
+                        and t - row["last_heartbeat"] <= HEARTBEAT_FRESH_SECONDS:
+                    return True
             row = c.execute("SELECT last_heartbeat FROM daemon WHERE id=1").fetchone()
         return bool(row and row["last_heartbeat"]
-                    and now() - row["last_heartbeat"] <= HEARTBEAT_FRESH_SECONDS)
+                    and t - row["last_heartbeat"] <= HEARTBEAT_FRESH_SECONDS)
 
     # ---------- claim / admitted / release / result ----------
     def claim_once(self, agent_id=None):
         self.sweep()
-        if not self.heartbeat_fresh():
+        if not self.heartbeat_fresh(agent_id):
             return None, "heartbeat_stale"
         t = now()
+        agent = str(agent_id or "")
         with self.lock, self._conn() as c:
-            # Direct assignment: unassigned and local:* jobs are claimable by
-            # the daemon. Jobs assigned to muse:*/human:* wait for that agent.
+            # Direct assignment: the local daemon claims unassigned and
+            # local:* jobs (unchanged). A non-local daemon (muse:vm:*,
+            # vm:*) may only claim jobs assigned exactly to itself.
+            # With no agent (legacy direct calls) keep the local rule.
+            if agent and not agent.startswith("local:"):
+                cond = "assignee_id=?"
+                params = (agent,)
+            else:
+                cond = ("(assignee_id IS NULL OR assignee_id LIKE 'local:%' "
+                        "OR assignee_id=?)")
+                params = (agent,)
             row = c.execute(
-                """SELECT * FROM jobs WHERE state='pending' AND expires_at>?
+                f"""SELECT * FROM jobs WHERE state='pending' AND expires_at>?
                    AND (approval_required=0 OR approval_status='approved')
-                   AND (assignee_id IS NULL OR assignee_id LIKE 'local:%'
-                        OR assignee_id=?)
-                   ORDER BY seq ASC LIMIT 1""", (t, agent_id or "")).fetchone()
+                   AND {cond}
+                   ORDER BY seq ASC LIMIT 1""", (t,) + params).fetchone()
             if not row:
                 return None, "empty"
             c.execute(
@@ -1208,7 +1378,7 @@ class Relay:
                 self._dead_letter(c, row, exact_error or "released, max attempts")
         return self.get_job(job_id)
 
-    def result(self, job_id, spec):
+    def result(self, job_id, spec, daemon_agent=None, agent_id=None):
         status = spec.get("status")
         if status not in ("done", "input_required", "failed"):
             raise ValueError("result status must be done, input_required, or failed")
@@ -1220,7 +1390,23 @@ class Relay:
         scan_secrets(spec.get("final_text") or "", "final_text")
         scan_secrets(spec.get("exact_error") or "", "exact_error")
         scan_secrets(spec.get("files_changed") or [], "files_changed")
-        author_id = spec.get("author_id") or "local:opencode:general"
+        resolved = str(daemon_agent or agent_id or "")
+        if resolved:
+            # Result author must match the daemon's namespace; the
+            # default author is the daemon itself.
+            prefix = daemon_namespace_prefix(resolved)
+            author_id = spec.get("author_id") or resolved
+            if prefix:
+                if not str(author_id).startswith(prefix):
+                    raise PermissionError(
+                        f"daemon {resolved} may only report results as "
+                        f"{prefix}* identities, not {author_id}")
+            elif author_id != resolved:
+                raise PermissionError(
+                    f"daemon {resolved} may only report results as itself, "
+                    f"not {author_id}")
+        else:
+            author_id = spec.get("author_id") or "local:opencode:general"
         author = self.require_identity(author_id)
         envelope = {
             "author_id": author_id,
@@ -1253,8 +1439,9 @@ class Relay:
                    admission_id=COALESCE(?, admission_id), lease_expires_at=NULL,
                    updated_at=? WHERE job_id=?""",
                 (status, json.dumps(envelope), envelope["exact_error"],
-                 envelope["admission_id"], t, job_id))
-            if envelope["session_id"]:
+                  envelope["admission_id"], t, job_id))
+            if envelope["session_id"] \
+                    and (not resolved or resolved.startswith("local:")):
                 c.execute(
                     """INSERT INTO daemon_conversations
                        (conversation_id, session_id, folder, title, last_used)
@@ -1408,37 +1595,44 @@ def make_handler(relay):
                 if path == "/relay/pair":
                     try:
                         out = relay.pair(spec.get("code"), spec.get("token"),
-                                         spec.get("machine"))
+                                         spec.get("machine"),
+                                         agent_id=spec.get("agent_id")
+                                         or "local:opencode:general")
                     except PermissionError as e:
                         return self._send(403, {"error": str(e)})
                     return self._send(200, out)
-                if not self._daemon_auth():
+                daemon_agent = self._daemon_auth()
+                if not daemon_agent:
                     return self._send(401, {"error": "daemon token rejected"})
+                author_prefixes = daemon_author_prefixes(daemon_agent)
                 if path == "/relay/daemon/heartbeat":
-                    return self._send(200, relay.heartbeat(spec))
+                    return self._send(200, relay.heartbeat(
+                        spec, daemon_agent=daemon_agent))
                 if path == "/relay/daemon/rotate-token":
                     return self._send(200, relay.rotate_token(
-                        spec.get("new_token")))
+                        spec.get("new_token"), daemon_agent=daemon_agent))
                 if path == "/relay/daemon/claim":
+                    # The authenticated daemon identity claims, never a
+                    # client-asserted agent_id.
                     job, why = relay.claim_long_poll(
                         float(spec.get("wait_seconds") or 20),
-                        agent_id=spec.get("agent_id"))
+                        agent_id=daemon_agent)
                     if job:
                         return self._send(200, {"job": job})
                     return self._send(200, {"job": None, "reason": why})
                 if path == "/relay/events":
-                    # Daemon channel speaks only as local:* identities.
+                    # Daemon channel speaks only within its own namespace.
                     event = relay.create_event(
-                        spec, author_prefixes=("local:",),
-                        default_author="local:opencode:general")
+                        spec, author_prefixes=author_prefixes,
+                        default_author=daemon_agent)
                     return self._send(201, event)
                 mb = re.fullmatch(r"/relay/jobs/([^/]+)/bid", path)
                 if mb:
                     ev = relay.bid(
                         mb.group(1),
-                        spec.get("author_id") or "local:opencode:general",
+                        spec.get("author_id") or daemon_agent,
                         spec.get("body") or "",
-                        author_prefixes=("local:",))
+                        author_prefixes=author_prefixes)
                     if not ev:
                         return self._send(404, {"error": "job not found"})
                     return self._send(201, ev)
@@ -1450,7 +1644,8 @@ def make_handler(relay):
                     elif action == "release":
                         job = relay.release(job_id, spec.get("exact_error"))
                     else:
-                        job = relay.result(job_id, spec)
+                        job = relay.result(job_id, spec,
+                                           daemon_agent=daemon_agent)
                     if not job:
                         return self._send(404, {"error": "job not found"})
                     return self._send(200, job)
