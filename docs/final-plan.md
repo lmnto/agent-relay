@@ -83,3 +83,6 @@ Agent-bus bridge post-exam busd local truth relay cloud ledger origin stamp idem
 
 ## Acceptance tests
 Reuse job correct chat done, explicit envelope final correct, UI localhost project conversations input output status next step ping broadcast realtime poll, autostart Ready, relay v3 auth 401 unauth, free audit no paid resource, branch tests 45 relay tests 19.
+
+## Round 10 confirm
+Ping event seq 6 visible UI relay-v3 project visibility, events seq 1 to 6, daemon UI single, autostart Ready, branch 35479ce, tests 45 pass, explicit envelope.
