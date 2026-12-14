@@ -209,6 +209,11 @@ class RelayClient:
         q = f"?limit={limit}" + (f"&state={state}" if state else "")
         return self._call("GET", f"/relay/jobs{q}").get("jobs") or []
 
+    def list_events(self, since=None, limit=100):
+        """Relay v3 event stream (Phase A explicit result path)."""
+        q = f"?limit={limit}" + (f"&since={since}" if since is not None else "")
+        return self._call("GET", f"/relay/events{q}").get("events") or []
+
     def release(self, job_id, error):
         return self._call("POST", f"/relay/jobs/{job_id}/release",
                           {"exact_error": str(error)[:500]})
@@ -436,9 +441,14 @@ class Daemon:
             f"allow_write={job.get('allow_write')} allow_network={job.get('allow_network')} "
             f"limits={limits}\n"
             f"{job.get('instruction', '')}\n"
-            f"Finish with a JSON result envelope (status, final_text, files_changed, "
-            f"tests_run, exact_error, artifact_links, next_step) "
-            f"or plain final text; the daemon wraps it into the agreed format."
+            f"Publish your FINAL result by running this exact command from the "
+            f"worktree (keep --job-id as shown, replace only quoted values):\n"
+            f"python3 local/report_result.py --config local/config.json "
+            f"--job-id {job_id} --final-text \"YOUR FINAL TEXT\" "
+            f"[--status done] [--files '[]'] [--tests '[]'] [--next-step \"...\"]\n"
+            f"Plain/session text is NOT a reliable result (inference is a bounded "
+            f"fallback only). The relay stamps your author from the daemon token; "
+            f"never claim human:* or muse:* authorship. queue delivery, never steer."
         )
         # Register conversation identity via heartbeat before admitting, so a
         # result authored local:opencode:<cid> is accepted by the relay.
@@ -560,19 +570,68 @@ class Daemon:
             return idle > admitted_after_ms
         return idle > 0
 
-    def wait_for_result(self, job, sid, admission_id, admitted_after_ms=0, conversation_id=None):
-        """Wait for the session TURN to finish, then take its LAST assistant text.
+    def explicit_result(self, job_id):
+        """Phase A: agent-authored kind=output event bound to this job.
 
-        Interim assistant messages in a long turn carry time.completed of
-        their own, so first-completed-text is not final. A result is only
-        captured when (a) the session is no longer running (or running-state
-        is unknown), and (b) the last text has been stable for the settle
-        window. JSON envelopes are parsed only from that final text.
+        Authorship is stamped by the relay from the daemon token, not from
+        the event body. Returns the body envelope dict, or None. Any run of
+        report_result.py publishes exactly this event.
+        """
+        list_events = getattr(self.relay, "list_events", None)
+        if list_events is None:
+            return None
+        try:
+            events = list_events(limit=200) or []
+            for e in events:
+                if e.get("kind") != "output" or e.get("job_id") != job_id:
+                    continue
+                body = e.get("body")
+                if isinstance(body, str):
+                    try:
+                        body = json.loads(body)
+                    except Exception:
+                        continue
+                if isinstance(body, dict) and body.get("final_text"):
+                    return body
+        except Exception:
+            return None
+        return None
+
+    def _normalize_envelope(self, raw, job, sid, admission_id, conversation_id):
+        """Build the protocol envelope; routing/authorship stay daemon-owned."""
+        cid = conversation_id or job.get("conversation_id")
+        env = {"job_id": job["job_id"], "admission_id": admission_id,
+               "conversation_id": cid, "session_id": sid,
+               "folder": job.get("folder", "."),
+               "author_id": self.result_author_id(cid),
+               "status": raw.get("status") or "done",
+               "final_text": raw.get("final_text") or "",
+               "files_changed": raw.get("files_changed") or [],
+               "tests_run": [
+                   t if isinstance(t, dict) else {"name": str(t), "result": "pass"}
+                   for t in (raw.get("tests_run") or [])],
+               "exact_error": raw.get("exact_error"),
+               "artifact_links": raw.get("artifact_links") or [],
+               "next_step": raw.get("next_step")}
+        return env
+
+    def wait_for_result(self, job, sid, admission_id, admitted_after_ms=0, conversation_id=None):
+        """Capture the result: explicit relay event first, bounded inference fallback.
+
+        Phase A removes the inference race. The agent that did the work runs
+        report_result.py, which publishes a kind=output relay event bound to
+        job_id; that event is authoritative and wins on the first poll.
+        Session-message inference stays only as a bounded fallback inside
+        result_inference_seconds (default 20s) — it can no longer fire
+        twelve minutes later on an interim line. Routing and authorship are
+        always daemon-owned, never body-asserted.
         """
         timeout = int(job.get("timeout_s", EXEC_TIMEOUT_SECS))
         settle = float(self.cfg.get("result_settle_seconds", 2))
         poll = float(self.cfg.get("result_poll_seconds", 2))
-        deadline = time.time() + timeout
+        inference_window = float(self.cfg.get("result_inference_seconds", 20))
+        started = time.time()
+        deadline = started + timeout
         last_lease_hb = time.time()
         stable_key = None
         stable_since = time.time()
@@ -583,60 +642,53 @@ class Daemon:
                 except Exception:
                     pass
                 last_lease_hb = time.time()
-            try:
-                msgs = self.oc.list_messages(sid)
-            except Exception:
-                msgs = []
-            texts = []
-            for m in msgs:
-                if m.get("type") != "assistant":
-                    continue
-                if admitted_after_ms and int((m.get("time") or {}).get("created", 0)) < admitted_after_ms:
-                    continue  # ignore earlier turns in a reused session
-                if not (m.get("time") or {}).get("completed"):
-                    continue
-                for p in m.get("content") or []:
-                    if p.get("type") == "text" and p.get("text"):
-                        texts.append(p["text"])
-            if texts:
-                key = hashlib.sha256(texts[-1].encode()).hexdigest() + f":{len(texts)}"
-                if key != stable_key:
-                    stable_key = key
-                    stable_since = time.time()
-                finished = self._turn_finished(sid, admitted_after_ms)
-                if finished is None:
-                    # No session_info on this client (test doubles): fall back
-                    # to running-state + settle.
-                    running = self._session_running(sid)
-                    finished = running is not True
-                settled = (time.time() - stable_since) >= settle
-                if finished and settled:
-                    final = texts[-1]
-                    cid = conversation_id or job.get("conversation_id")
-                    env = {"job_id": job["job_id"], "admission_id": admission_id,
-                           "conversation_id": cid, "session_id": sid,
-                           "folder": job.get("folder", "."),
-                           "author_id": self.result_author_id(cid),
-                           "status": "done",
-                           "final_text": final, "files_changed": [], "tests_run": [],
-                           "exact_error": None, "artifact_links": [], "next_step": None}
-                    try:
-                        parsed = json.loads(final)
-                        if isinstance(parsed, dict) and "final_text" in parsed:
-                            keep = {k: env[k] for k in ("job_id", "admission_id", "conversation_id",
-                                                        "session_id", "folder", "author_id")}
-                            env.update(parsed); env.update(keep)
-                            env["status"] = parsed.get("status", "done")
-                    except Exception:
-                        pass
-                    # normalize tests_run to protocol [{name, result}]
-                    env["tests_run"] = [
-                        t if isinstance(t, dict) else {"name": str(t), "result": "pass"}
-                        for t in (env.get("tests_run") or [])]
-                    env.setdefault("artifact_links", [])
-                    env.setdefault("job_id", job["job_id"])
-                    env["admission_id"] = admission_id
-                    return env
+
+            # Phase A primary path: agent-authored output event for this job.
+            explicit = self.explicit_result(job["job_id"])
+            if explicit is not None:
+                return self._normalize_envelope(explicit, job, sid, admission_id, conversation_id)
+
+            # Bounded fallback only: infer from session text early in the turn.
+            if (time.time() - started) <= inference_window:
+                try:
+                    msgs = self.oc.list_messages(sid)
+                except Exception:
+                    msgs = []
+                texts = []
+                for m in msgs:
+                    if m.get("type") != "assistant":
+                        continue
+                    if admitted_after_ms and int((m.get("time") or {}).get("created", 0)) < admitted_after_ms:
+                        continue  # ignore earlier turns in a reused session
+                    if not (m.get("time") or {}).get("completed"):
+                        continue
+                    for p in m.get("content") or []:
+                        if p.get("type") == "text" and p.get("text"):
+                            texts.append(p["text"])
+                if texts:
+                    key = hashlib.sha256(texts[-1].encode()).hexdigest() + f":{len(texts)}"
+                    if key != stable_key:
+                        stable_key = key
+                        stable_since = time.time()
+                    finished = self._turn_finished(sid, admitted_after_ms)
+                    if finished is None:
+                        # No session_info on this client (test doubles): fall back
+                        # to running-state + settle.
+                        running = self._session_running(sid)
+                        finished = running is not True
+                    settled = (time.time() - stable_since) >= settle
+                    if finished and settled:
+                        final = texts[-1]
+                        raw = {}
+                        try:
+                            parsed = json.loads(final)
+                            if isinstance(parsed, dict) and "final_text" in parsed:
+                                raw = parsed
+                        except Exception:
+                            pass
+                        return self._normalize_envelope(
+                            raw if raw else {"final_text": final},
+                            job, sid, admission_id, conversation_id)
             time.sleep(poll)
         cid = conversation_id or job.get("conversation_id")
         return {"job_id": job["job_id"], "admission_id": admission_id,
@@ -644,8 +696,8 @@ class Daemon:
                 "author_id": self.result_author_id(cid),
                 "status": "failed", "final_text": "",
                 "files_changed": [], "tests_run": [], "artifact_links": [],
-                "exact_error": f"timeout after {timeout}s waiting for session result",
-                "next_step": "Man To to inspect session"}
+                "exact_error": f"timeout after {timeout}s waiting for explicit result event",
+                "next_step": "Man To to inspect session / run report_result.py"}
 
     def run(self, max_jobs=None):
         try:

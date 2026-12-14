@@ -8,9 +8,13 @@ class FakeRelay:
     def __init__(self):
         self.calls = []
         self.jobs_by_state = {}
+        self.events = []
 
     def list_jobs(self, state=None, limit=50):
         return list(self.jobs_by_state.get(state, []))
+
+    def list_events(self, since=None, limit=100):
+        return list(self.events[-limit:]) if limit else list(self.events)
 
     def ack_admitted(self, j, a): self.calls.append(("admitted", j, a))
     def post_result(self, j, env): self.calls.append(("result", j, env))
@@ -348,6 +352,62 @@ class DaemonTests(unittest.TestCase):
         kinds = [c[0] for c in d.relay.calls]
         self.assertIn("release", kinds)
         self.assertNotIn("result", kinds)
+
+    def test_explicit_output_event_wins_over_interim_session_text(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        # Script a long, still-running turn with interim text present; an
+        # explicit event must win immediately regardless of session state.
+        oc.sessions[sid]["msgs"] = [
+            {"type": "assistant", "id": "m1",
+             "time": {"created": 2000, "completed": 2100},
+             "content": [{"type": "text", "text": "INTERIM status"}]}]
+        oc.session_active = lambda: {sid: {"type": "running"}}
+        oc.session_info = lambda s: {"time": {"idle": 500}}
+        env_body = {"final_text": "EXPLICIT RESULT", "files_changed": ["a.py"],
+                    "tests_run": [{"name": "t", "result": "pass"}],
+                    "next_step": "merge it"}
+        d.relay.events = [{"seq": 1, "job_id": "exp1", "kind": "output",
+                           "author_id": "local:opencode:general",
+                           "body": json.dumps(env_body)}]
+        env = d.process_one({"job_id": "exp1", "conversation_id": "conv_exp",
+                             "session_mode": "current", "folder": ".", "timeout_s": 5})
+        self.assertEqual(env["final_text"], "EXPLICIT RESULT")
+        self.assertEqual(env["files_changed"], ["a.py"])
+        self.assertEqual(env["next_step"], "merge it")
+        # current-mode persists the mapping, so the mapped conversation
+        # authors the result; never a body-asserted identity.
+        self.assertEqual(env["author_id"], "local:opencode:conv_exp")
+        self.assertEqual(env["status"], "done")
+
+    def test_output_event_for_other_job_is_ignored(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.relay.events = [{"seq": 1, "job_id": "some-other-job", "kind": "output",
+                           "body": json.dumps({"final_text": "WRONG JOB"})}]
+        env = d.process_one({"job_id": "mine", "conversation_id": "conv_m",
+                             "session_mode": "current", "folder": ".", "timeout_s": 5})
+        self.assertNotEqual(env["final_text"], "WRONG JOB")
+
+    def test_inference_disabled_after_bounded_window(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        oc.session_active = lambda: {}
+        oc.session_info = lambda s: {"time": {"idle": 9999999999}}
+        oc.list_messages = lambda s: [
+            {"type": "assistant", "id": "m", "time": {"created": 2000, "completed": 2100},
+             "content": [{"type": "text", "text": "LATE INTERIM"}]}]
+        d.cfg["result_inference_seconds"] = 0.02
+        env = d.wait_for_result(
+            {"job_id": "bnd", "conversation_id": "conv_b", "folder": ".",
+             "timeout_s": 1},
+            sid, "msg_x", 1000, conversation_id="conv_b")
+        self.assertEqual(env["status"], "failed")
+        self.assertIn("explicit result event", env["exact_error"])
+        self.assertEqual(env["final_text"], "")
 
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
