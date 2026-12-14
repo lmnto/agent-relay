@@ -409,6 +409,26 @@ class DaemonTests(unittest.TestCase):
         self.assertIn("explicit result event", env["exact_error"])
         self.assertEqual(env["final_text"], "")
 
+    def test_run_survives_claim_network_errors(self):
+        # A reset long poll killed the daemon in production; run() retries.
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        calls = {"n": 0}
+
+        def flaky(w=25):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise ConnectionResetError("connection forcibly closed")
+            return {"job_id": "survive1", "conversation_id": "conv_s",
+                    "session_mode": "current", "folder": ".", "timeout_s": 5}
+
+        d.relay.claim_next = flaky
+        with unittest.mock.patch("daemon.time.sleep", lambda *a: None):
+            done = d.run(max_jobs=1)
+        self.assertEqual(done, 1)
+        self.assertGreaterEqual(calls["n"], 3)
+
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
         self.assertEqual(reg, {"code": "123456",

@@ -711,7 +711,13 @@ class Daemon:
                 self.relay.heartbeat(self.heartbeat_payload())
             except Exception:
                 pass
-            job = self.relay.claim_next(25)
+            try:
+                job = self.relay.claim_next(25)
+            except Exception:
+                # Transient network failure (reset/timeout): a dropped long
+                # poll must not kill the daemon. Wait briefly and retry.
+                time.sleep(5)
+                continue
             if not job:
                 continue
             result = self.process_one(job)
