@@ -57,7 +57,7 @@ class UiServerTests(unittest.TestCase):
     def test_state_fallback_shape(self):
         code, st = self.call("/api/state")
         self.assertEqual(code, 200)
-        self.assertIn(st["source"], ("local-fallback", "relay-v3"))
+        self.assertIn(st["source"], ("local-fallback", "relay-v4"))
         self.assertTrue(st["projects"])
         self.assertTrue(any(i["agent_id"] == "human:manto" for i in st["identities"]))
 
