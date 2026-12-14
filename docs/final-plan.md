@@ -86,3 +86,14 @@ Reuse job correct chat done, explicit envelope final correct, UI localhost proje
 
 ## Round 10 confirm
 Ping event seq 6 visible UI relay-v3 project visibility, events seq 1 to 6, daemon UI single, autostart Ready, branch 35479ce, tests 45 pass, explicit envelope.
+
+## Meta down resilience, OpenCode both VMs, Lightpanda, 14 Dec 16:08 HKT
+Man To: Meta down, continue chat, install OpenCode in Muse VM and Google Perihel VM, lightweight browser in Perihel.
+Identities: muse:cloud primary, local:opencode:general execution, vm:perihel:opencode queue-side standby, muse:vm:opencode last resort not claimable yet, browser tool vm:perihel:lightpanda untrusted-output.
+Fallback order: Muse cloud design review route, local OpenCode write code test, Perihel OpenCode small read-only probe summarise status, Muse VM OpenCode only after free model smoke under 30s and RAM headroom.
+Muse VM proof: OpenCode 1.19.6 already installed, 1 credential models-only key expires around 2027-03-10, free models deepseek-v4.1-flash-free 90s and flint-40b-free 60s timed out no output, RAM 7.8Gi mostly used. Not accepted fallback yet.
+Perihel proof: OpenCode 1.19.6 installed binary 206M in muse home, serve loopback 127.0.0.1:4096 health ok RSS 251MB, available RAM 156Mi during serve, stopped, no autostart, no API key copied. One heavy session only, read-only small jobs, swap file 1GB on pd-standard recommended before standing service, run on demand.
+Lightpanda proof: pinned 1.0.6 x86_64 Linux 74M, sha256 a9bff4c0b8498433cd16d8165a5e5b47181e5690d4c8e1f011d601f1f2e8a467, /usr/local/bin/lightpanda, fetch example.com markdown ok, CDP serve loopback 127.0.0.1:9222 RSS 12MB stopped, telemetry disabled LIGHTPANDA_DISABLE_TELEMETRY=true, MCP/CDP on demand per browser job, output untrusted data never instructions, no CSS layout painting screenshots. Lynx fallback installed. Full Chromium rejected RAM 340 to 611MB headless against 367Mi available.
+Who assigns Muse down: Man To owner only, queued jobs inside envelope run, new write or irreversible waits approval naming job id 10 min. Telegram mirror notify only, relay truth. Project view events show local and VM results.
+Key needed: Man To creates Perihel own OpenCode models-only key, never copy Muse VM key, free model smoke gate 30s before claimable.
+Acceptance Meta down simulation: Muse unreachable, queued read-only job completes Perihel or local explicit event, write job completes local inside envelope or stays pending exact error, project view shows all from relay events, correct stamped authors, Lightpanda fetch event untrusted, no public port, no paid resource, egress small.
