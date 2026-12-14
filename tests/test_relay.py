@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -63,6 +65,7 @@ class RelayTest(unittest.TestCase):
         status, out = self.call("GET", "/relay/health")
         self.assertEqual(status, 200)
         self.assertTrue(out["ok"])
+        self.assertEqual(out["version"], 3)
 
     def test_create_new_conversation_generates_id(self):
         job = self.relay.create_job({"title": "t", "instruction": "do it",
@@ -248,6 +251,245 @@ class RelayTest(unittest.TestCase):
                          "local:opencode:general")
         self.assertEqual(out["result"]["conversation_id"],
                          job["conversation_id"])
+
+    # ---------- v3: projects, jobs list, events ----------
+    def test_project_id_default_explicit_invalid(self):
+        job = self.relay.create_job({"title": "t", "instruction": "x",
+                                     "folder": "."})
+        self.assertEqual(job["project_id"], "agent-bus")
+        job2 = self.relay.create_job({"title": "t", "instruction": "x",
+                                      "folder": ".",
+                                      "project_id": "climbing-app"})
+        self.assertEqual(job2["project_id"], "climbing-app")
+        for bad in ("Bad Project", "../x", "-lead", "a" * 65):
+            with self.assertRaises(ValueError, msg=bad):
+                self.relay.create_job({"title": "t", "instruction": "x",
+                                       "folder": ".", "project_id": bad})
+
+    def test_v2_db_migrates_jobs_preserved(self):
+        path = os.path.join(self.tmp.name, "v2.db")
+        c = sqlite3.connect(path)
+        c.executescript("""
+            CREATE TABLE jobs (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT UNIQUE NOT NULL, conversation_id TEXT NOT NULL,
+                folder TEXT NOT NULL, create_folder INTEGER NOT NULL DEFAULT 0,
+                session_mode TEXT NOT NULL, type TEXT NOT NULL,
+                title TEXT NOT NULL, instruction TEXT NOT NULL,
+                allow_write INTEGER NOT NULL DEFAULT 0,
+                allow_network INTEGER NOT NULL DEFAULT 0,
+                approval_required INTEGER NOT NULL DEFAULT 0,
+                approval_status TEXT NOT NULL DEFAULT 'not_required',
+                limits_json TEXT NOT NULL,
+                origin TEXT NOT NULL DEFAULT 'muse',
+                state TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 5,
+                lease_expires_at REAL, admission_id TEXT, result_json TEXT,
+                exact_error TEXT, created_at REAL NOT NULL,
+                expires_at REAL NOT NULL, updated_at REAL NOT NULL,
+                author_id TEXT NOT NULL DEFAULT 'muse:cloud');
+            CREATE TABLE daemon (
+                id INTEGER PRIMARY KEY CHECK (id = 1), token_hash TEXT,
+                machine TEXT, opencode_running INTEGER NOT NULL DEFAULT 0,
+                general_session_id TEXT, general_folder TEXT,
+                busy INTEGER NOT NULL DEFAULT 0, last_heartbeat REAL,
+                paired_at REAL);
+            INSERT INTO daemon (id, token_hash, machine, paired_at)
+            VALUES (1, 'hash-kept', 'Toto', 1700000000);
+        """)
+        t = time.time()
+        c.execute(
+            """INSERT INTO jobs (job_id, conversation_id, folder, session_mode,
+               type, title, instruction, limits_json, state, created_at,
+               expires_at, updated_at)
+               VALUES ('old-job','conv_old','.','current','task','old','keep me',
+                       '{}','done',?,?,?)""", (t, t + 86400, t))
+        c.commit()
+        c.close()
+        migrated = relay_mod.Relay(path)
+        job = migrated.get_job("old-job")
+        self.assertEqual(job["project_id"], "agent-bus")
+        self.assertEqual(job["instruction"], "keep me")
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["status"], "done")
+        status = migrated.daemon_status()
+        self.assertTrue(status["paired"])
+        self.assertEqual(status["machine"], "Toto")
+        self.assertEqual(migrated.list_events()["events"], [])
+        self.assertEqual(migrated.list_projects()[0]["project_id"],
+                         "agent-bus")
+
+    def test_get_jobs_and_projects_daemon_auth(self):
+        self.pair_and_heartbeat()
+        a = self.relay.create_job({
+            "title": "a", "instruction": "prompt a", "folder": ".",
+            "conversation_id": "conv_known", "session_mode": "reuse"})
+        b = self.relay.create_job({
+            "title": "b", "instruction": "prompt b", "folder": ".",
+            "project_id": "other-proj", "session_mode": "current"})
+        self.relay.result(a["job_id"], {
+            "status": "done", "final_text": "out a", "session_id": "ses_known",
+            "author_id": "local:opencode:conv_known",
+            "next_step": "review"})
+        for path in ("/relay/jobs", "/relay/projects", "/relay/events"):
+            status, _ = self.call("GET", path)
+            self.assertEqual(status, 401, path)
+            status, _ = self.call("GET", path, token="wrong-token-0123456789abcdef00")
+            self.assertEqual(status, 401, path)
+        status, out = self.call("GET", "/relay/jobs?limit=10", token=TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(out["count"], 2)
+        self.assertEqual(out["jobs"][0]["job_id"], b["job_id"])  # recent first
+        ja = [j for j in out["jobs"] if j["job_id"] == a["job_id"]][0]
+        self.assertEqual(ja["project_id"], "agent-bus")
+        self.assertEqual(ja["conversation_id"], "conv_known")
+        self.assertEqual(ja["state"], "done")
+        self.assertEqual(ja["status"], "done")
+        self.assertEqual(ja["instruction"], "prompt a")
+        self.assertEqual(ja["author_id"], "muse:cloud")
+        self.assertEqual(ja["result"]["final_text"], "out a")
+        self.assertEqual(ja["result"]["author_id"],
+                         "local:opencode:conv_known")
+        self.assertEqual(ja["result"]["author"]["kind"], "conversation")
+        self.assertEqual(ja["result"]["project_id"], "agent-bus")
+        self.assertEqual(ja["result"]["next_step"], "review")
+        # filters: project, conversation, status alias
+        _, out = self.call("GET", "/relay/jobs?project_id=other-proj",
+                           token=TOKEN)
+        self.assertEqual([j["job_id"] for j in out["jobs"]], [b["job_id"]])
+        _, out = self.call(
+            "GET", "/relay/jobs?conversation_id=conv_known&status=done",
+            token=TOKEN)
+        self.assertEqual([j["job_id"] for j in out["jobs"]], [a["job_id"]])
+        status, _ = self.call("GET", "/relay/jobs?status=nope", token=TOKEN)
+        self.assertEqual(status, 400)
+        # projects derived counts
+        self.relay.create_event(
+            {"kind": "broadcast", "body": "hello project"},
+            author_prefixes=("muse:",), default_author="muse:cloud")
+        status, out = self.call("GET", "/relay/projects", token=TOKEN)
+        self.assertEqual(status, 200)
+        projs = {p["project_id"]: p for p in out["projects"]}
+        self.assertEqual(projs["agent-bus"]["job_count"], 1)
+        self.assertEqual(projs["agent-bus"]["done"], 1)
+        self.assertEqual(projs["agent-bus"]["event_count"], 1)
+        self.assertEqual(projs["agent-bus"]["conversations"], ["conv_known"])
+        self.assertEqual(projs["agent-bus"]["conversation_count"], 1)
+        self.assertEqual(projs["other-proj"]["job_count"], 1)
+        self.assertEqual(projs["other-proj"]["pending"], 1)
+        self.assertEqual(projs["other-proj"]["states"], {"pending": 1})
+        self.assertIsNotNone(projs["agent-bus"]["last_activity_at"])
+
+    def test_events_post_daemon_local_author_only(self):
+        self.pair_and_heartbeat()
+        status, _ = self.call("POST", "/relay/events",
+                              {"kind": "broadcast", "body": "x"})
+        self.assertEqual(status, 401)
+        # daemon may not speak as muse or human
+        for author in ("muse:cloud", "human:manto", "vm:perihel"):
+            status, out = self.call("POST", "/relay/events", {
+                "kind": "broadcast", "body": "spoof", "author_id": author},
+                token=TOKEN)
+            self.assertEqual(status, 403, (author, out))
+        # unknown local author rejected
+        status, _ = self.call("POST", "/relay/events", {
+            "kind": "status", "body": "x",
+            "author_id": "local:opencode:ghost"}, token=TOKEN)
+        self.assertEqual(status, 400)
+        # local ping with mention
+        status, ev = self.call("POST", "/relay/events", {
+            "kind": "ping", "body": "your turn",
+            "author_id": "local:opencode:conv_known",
+            "conversation_id": "conv_known",
+            "mentions": ["muse:cloud"]}, token=TOKEN)
+        self.assertEqual(status, 201, ev)
+        self.assertEqual(ev["project_id"], "agent-bus")
+        self.assertEqual(ev["mentions"], ["muse:cloud"])
+        self.assertEqual(ev["author"]["agent_id"], "local:opencode:conv_known")
+        self.assertEqual(ev["visibility"], "project")
+        self.assertTrue(ev["event_id"].startswith("evt_"))
+        # ping without mentions, bad kind, bad visibility, unknown mention
+        for spec in ({"kind": "ping", "body": "x"},
+                     {"kind": "shout", "body": "x"},
+                     {"kind": "status", "body": "x", "visibility": "secret"},
+                     {"kind": "ping", "body": "x",
+                      "mentions": ["muse:ghost"]}):
+            status, _ = self.call("POST", "/relay/events", spec, token=TOKEN)
+            self.assertEqual(status, 400, spec)
+
+    def test_events_since_seq_incremental(self):
+        self.pair_and_heartbeat()
+        e1 = self.relay.create_event(
+            {"kind": "broadcast", "body": "one"},
+            author_prefixes=("muse:",), default_author="muse:cloud")
+        e2 = self.relay.create_event(
+            {"kind": "status", "body": "two", "project_id": "other-proj"},
+            author_prefixes=("muse:",), default_author="muse:cloud")
+        status, out = self.call("GET", "/relay/events", token=TOKEN)
+        self.assertEqual([e["seq"] for e in out["events"]],
+                         [e1["seq"], e2["seq"]])
+        self.assertEqual(out["next_since"], e2["seq"])
+        status, out = self.call(
+            "GET", f"/relay/events?since={e1['seq']}", token=TOKEN)
+        self.assertEqual([e["body"] for e in out["events"]], ["two"])
+        status, out = self.call(
+            "GET", f"/relay/events?since={e2['seq']}", token=TOKEN)
+        self.assertEqual(out["events"], [])
+        self.assertEqual(out["next_since"], e2["seq"])
+        _, out = self.call("GET", "/relay/events?project_id=other-proj",
+                           token=TOKEN)
+        self.assertEqual([e["body"] for e in out["events"]], ["two"])
+        # job-linked event inherits project and conversation
+        job = self.relay.create_job({
+            "title": "t", "instruction": "x", "folder": ".",
+            "project_id": "other-proj", "conversation_id": "conv_known",
+            "session_mode": "reuse"})
+        ev = self.relay.create_event(
+            {"kind": "next_step", "body": "do next", "job_id": job["job_id"]},
+            author_prefixes=("muse:",), default_author="muse:cloud")
+        self.assertEqual(ev["project_id"], "other-proj")
+        self.assertEqual(ev["conversation_id"], "conv_known")
+        with self.assertRaises(ValueError):
+            self.relay.create_event(
+                {"kind": "note", "body": "x", "job_id": "missing"},
+                author_prefixes=("muse:",), default_author="muse:cloud")
+
+    def test_relayctl_create_project_and_event(self):
+        relay_py = os.path.join(os.path.dirname(__file__), "..", "relay.py")
+
+        def ctl(*args):
+            r = subprocess.run(
+                [sys.executable, relay_py, "--db", self.db, *args],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+
+        job = ctl("create", "--title", "cli", "--instruction", "via cli",
+                  "--folder", ".", "--project-id", "cli-proj")
+        self.assertEqual(job["project_id"], "cli-proj")
+        ev = ctl("event", "create", "--kind", "ping", "--body", "ping local",
+                 "--project-id", "cli-proj",
+                 "--mentions", "local:opencode:general")
+        self.assertEqual(ev["author_id"], "muse:cloud")
+        self.assertEqual(ev["kind"], "ping")
+        self.assertEqual(ev["mentions"], ["local:opencode:general"])
+        ev2 = ctl("event", "create", "--kind", "broadcast",
+                  "--body", "all hands")
+        self.assertEqual(ev2["project_id"], "agent-bus")
+        out = ctl("event", "list", "--since", str(ev["seq"]))
+        self.assertEqual([e["body"] for e in out["events"]], ["all hands"])
+        self.assertEqual(out["next_since"], ev2["seq"])
+        projs = {p["project_id"]: p for p in ctl("projects")}
+        self.assertEqual(projs["cli-proj"]["job_count"], 1)
+        self.assertEqual(projs["cli-proj"]["event_count"], 1)
+        # relayctl may not speak as local or human
+        r = subprocess.run(
+            [sys.executable, relay_py, "--db", self.db, "event", "create",
+             "--kind", "broadcast", "--body", "spoof",
+             "--author-id", "human:manto"],
+            capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":
