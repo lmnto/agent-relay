@@ -45,11 +45,22 @@ MAX_ATTEMPTS = 5
 MAX_BODY = 128 * 1024
 MAX_INSTRUCTION = 32 * 1024
 MAX_FINAL_TEXT = 16 * 1024
-# GCP Always Free egress is 1 GB/month. Budget below it, fail closed at 90%.
+# GCP Always Free egress is 1 GB/month. Budget below it, fail closed at 90%
+# for bulk GET reads and at 95% for nonessential POST traffic.
 EGRESS_BUDGET_BYTES = int(os.environ.get("RELAY_EGRESS_BUDGET_BYTES", 800_000_000))
+EGRESS_FREE_LIMIT_BYTES = 1_000_000_000
+EGRESS_ALERT_THRESHOLDS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100)
+EGRESS_BASIS_BUDGET = "800MB"
+EGRESS_BASIS_FREE = "1GB"
+# At >= this percent of the 800MB budget, nonessential POSTs (events/bids)
+# are blocked; alert/approval/status events and daemon
+# heartbeat/claim/result stay essential and allowed.
+EGRESS_POST_BLOCK_PCT = 95
+EGRESS_EXEMPT_EVENT_KINDS = {"alert", "approval", "status"}
 JOB_TYPES = {"task", "summarise_file", "code_change", "build_test", "local_check", "question"}
 SESSION_MODES = {"new", "reuse", "current"}
 STATES = {"pending", "claimed", "admitted", "working", "done", "input_required", "dead", "cancelled"}
+TERMINAL_STATES = {"done", "dead", "cancelled"}
 LOCAL_ROOT = r"C:\Users\totot\Documents\antigravity_projects"
 IDENTITY_KINDS = {"human", "human-device", "agent", "subagent", "conversation",
                   "web-agent", "machine-agent", "service"}
@@ -163,14 +174,23 @@ def validate_folder(folder):
     if not isinstance(folder, str) or not folder.strip():
         raise ValueError("folder must be a non-empty relative path")
     f = folder.strip().replace("\\", "/")
-    if "\x00" in f or ":" in f:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in f) or ":" in f:
         raise ValueError("folder contains illegal characters")
     if f.startswith("/") or f.startswith("~"):
         raise ValueError("folder must be relative, absolute paths rejected")
-    parts = [p for p in f.split("/") if p not in ("", ".")]
-    for p in parts:
+    raw_parts = f.split("/")
+    parts = [p for p in raw_parts if p not in ("", ".")]
+    if len(parts) > 16:
+        raise ValueError("folder depth exceeds 16")
+    for p in raw_parts:
+        if p in ("", "."):
+            continue
+        if len(p) > 128:
+            raise ValueError("folder segment exceeds 128 chars")
         if p == "..":
             raise ValueError("folder traversal (..) rejected")
+        if p[-1] in (" ", "."):
+            raise ValueError("folder segment trailing dot/space rejected")
     return "/".join(parts) if parts else "."
 
 
@@ -179,6 +199,7 @@ class Relay:
         self.db_path = db_path
         self.lock = threading.Lock()
         self.egress_budget_bytes = EGRESS_BUDGET_BYTES
+        self._egress_lock = threading.Lock()
         self._egress_buf = 0
         self._egress_reqs = 0
         self.started_at = now()
@@ -295,6 +316,14 @@ class Relay:
                     month TEXT PRIMARY KEY,
                     bytes_out INTEGER NOT NULL DEFAULT 0,
                     requests INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS egress_alerts (
+                    month TEXT NOT NULL,
+                    basis TEXT NOT NULL,
+                    threshold INTEGER NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    fired_at REAL NOT NULL,
+                    PRIMARY KEY (month, basis, threshold)
                 );
                 INSERT OR IGNORE INTO daemon (id) VALUES (1);
                 """
@@ -816,39 +845,146 @@ class Relay:
         return time.strftime("%Y-%m", time.gmtime(now()))
 
     def record_egress(self, nbytes):
-        self._egress_buf += int(nbytes)
-        self._egress_reqs += 1
-        if self._egress_buf >= 32768:
+        with self._egress_lock:
+            self._egress_buf += int(nbytes)
+            self._egress_reqs += 1
+            should_flush = self._egress_buf >= 32768
+        if should_flush:
             self._flush_egress()
 
+    def _egress_bases(self):
+        """(basis label, denominator bytes) for every alert basis: the
+        800MB safety budget (configured budget, 800,000,000 by default)
+        and the 1GB Always Free limit."""
+        return ((EGRESS_BASIS_BUDGET, max(1, int(self.egress_budget_bytes))),
+                (EGRESS_BASIS_FREE, EGRESS_FREE_LIMIT_BYTES))
+
+    def _fire_egress_alerts(self, c, month, used):
+        """Fire one alert event per crossed threshold per basis per month.
+
+        Caller must hold self.lock and pass its connection, so the
+        egress_alerts row and the relay event land in one transaction.
+        INSERT OR IGNORE on the (month, basis, threshold) primary key is
+        what makes a simulated/recrossed threshold never refire.
+        No Telegram send here: the event body notes notify=deferred and
+        the mirror picks the alert up later, post-exam/approval only.
+        """
+        fired = []
+        t = now()
+        used = int(used)
+        for basis, denom in self._egress_bases():
+            for thr in EGRESS_ALERT_THRESHOLDS:
+                if used * 100 < thr * denom:
+                    continue
+                cur = c.execute(
+                    """INSERT OR IGNORE INTO egress_alerts
+                       (month, basis, threshold, bytes, fired_at)
+                       VALUES (?,?,?,?,?)""",
+                    (month, basis, thr, used, t))
+                if cur.rowcount == 0:
+                    continue
+                level = "critical" if thr >= 95 else "warn"
+                body = (
+                    f"egress alert: basis={basis} threshold={thr}% "
+                    f"level={level} bytes_used={used} basis_bytes={denom} "
+                    f"month={month} notify=deferred no Telegram send in "
+                    "relay; mirror picks up alert later post-exam/approval only")
+                c.execute(
+                    """INSERT INTO events (event_id, project_id,
+                       conversation_id, job_id, author_id, kind, body,
+                       visibility, mentions, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    ("evt_" + secrets.token_hex(8), DEFAULT_PROJECT_ID,
+                     None, None, "vm:perihel", "alert", body, "project",
+                     json.dumps(["muse:cloud"]), t))
+                fired.append({"month": month, "basis": basis,
+                              "threshold": thr, "bytes": used,
+                              "fired_at": iso(t), "level": level})
+        return fired
+
+    def _check_egress_alerts(self, used=None):
+        """Idempotently fire any due alerts for the current month."""
+        month = self._egress_month()
+        if used is None:
+            with self._conn() as c:
+                row = c.execute(
+                    "SELECT bytes_out FROM egress_month WHERE month=?",
+                    (month,)).fetchone()
+            used = row["bytes_out"] if row else 0
+        with self.lock, self._conn() as c:
+            return self._fire_egress_alerts(c, month, used)
+
     def _flush_egress(self):
-        if not self._egress_buf and not self._egress_reqs:
-            return
+        with self._egress_lock:
+            if not self._egress_buf and not self._egress_reqs:
+                return None
+            buf, reqs = self._egress_buf, self._egress_reqs
+            self._egress_buf = 0
+            self._egress_reqs = 0
+        month = self._egress_month()
         with self.lock, self._conn() as c:
             c.execute(
                 """INSERT INTO egress_month (month, bytes_out, requests)
                    VALUES (?,?,?) ON CONFLICT(month) DO UPDATE SET
                    bytes_out=bytes_out+excluded.bytes_out,
                    requests=requests+excluded.requests""",
-                (self._egress_month(), self._egress_buf, self._egress_reqs))
-        self._egress_buf = 0
-        self._egress_reqs = 0
+                (month, buf, reqs))
+            row = c.execute(
+                "SELECT bytes_out FROM egress_month WHERE month=?",
+                (month,)).fetchone()
+            used = row["bytes_out"] if row else 0
+            self._fire_egress_alerts(c, month, used)
+        return used
 
     def egress_status(self):
         self._flush_egress()
+        month = self._egress_month()
         with self._conn() as c:
             row = c.execute("SELECT * FROM egress_month WHERE month=?",
-                            (self._egress_month(),)).fetchone()
+                            (month,)).fetchone()
         used = row["bytes_out"] if row else 0
         reqs = row["requests"] if row else 0
+        # Check on status too, so bytes landed by any path (direct DB
+        # write, restored backup) still fire once. PK dedupes refires.
+        self._check_egress_alerts(used)
+        with self._conn() as c:
+            fired_rows = c.execute(
+                """SELECT month, basis, threshold, bytes, fired_at
+                   FROM egress_alerts WHERE month=?
+                   ORDER BY CASE basis WHEN '800MB' THEN 0
+                                       WHEN '1GB' THEN 1 ELSE 2 END,
+                            threshold ASC""", (month,)).fetchall()
+        thresholds_fired = [
+            {"month": r["month"], "basis": r["basis"],
+             "threshold": r["threshold"], "bytes": r["bytes"],
+             "fired_at": iso(r["fired_at"])} for r in fired_rows]
+        fired_by_basis = {EGRESS_BASIS_BUDGET: [], EGRESS_BASIS_FREE: []}
+        for entry in thresholds_fired:
+            fired_by_basis.setdefault(entry["basis"], []).append(
+                entry["threshold"])
+        next_thresholds = {}
+        for basis in (EGRESS_BASIS_BUDGET, EGRESS_BASIS_FREE):
+            done = set(fired_by_basis.get(basis, []))
+            next_thresholds[basis] = next(
+                (thr for thr in EGRESS_ALERT_THRESHOLDS if thr not in done),
+                None)
         budget = max(1, int(self.egress_budget_bytes))
         pct = round(100.0 * used / budget, 2)
         level = "blocked" if pct >= 90 else ("warn" if pct >= 70 else "ok")
-        return {"month": self._egress_month(), "bytes_out_estimate": used,
+        return {"month": month, "bytes_out_estimate": used,
                 "requests": reqs, "budget_bytes": budget, "pct": pct,
+                "pct_of_1gb": round(100.0 * used / EGRESS_FREE_LIMIT_BYTES, 2),
+                "free_limit_bytes": EGRESS_FREE_LIMIT_BYTES,
                 "level": level,
+                "thresholds": list(EGRESS_ALERT_THRESHOLDS),
+                "thresholds_fired": thresholds_fired,
+                "thresholds_fired_by_basis": fired_by_basis,
+                "next_threshold": next_thresholds[EGRESS_BASIS_BUDGET],
+                "next_thresholds": next_thresholds,
                 "note": "payload bytes only, estimate; budget set below the "
-                        "1 GB Always Free egress allowance"}
+                        "1 GB Always Free egress allowance; alert events "
+                        "fire once per threshold (10..90,95,100) per basis "
+                        "per month, notify=deferred (no Telegram in relay)"}
 
     def status(self):
         """One page health dashboard. Daemon auth over HTTP, local via relayctl."""
@@ -920,28 +1056,60 @@ class Relay:
         return {"backup": out_path, "bytes": os.path.getsize(out_path),
                 "integrity": integrity, "jobs": jobs, "events": events}
 
-    def restore_test(self, src_path, dest_path):
+    def restore_test(self, src_path, dest_path, overwrite=False):
         """Restore src into a temp dest and verify. Never touches live db."""
-        if os.path.abspath(dest_path) == os.path.abspath(self.db_path):
+        if os.path.realpath(dest_path) == os.path.realpath(self.db_path):
             raise ValueError("restore-test dest must not be the live db")
         if not os.path.exists(src_path):
             raise ValueError(f"backup not found: {src_path}")
-        src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+        if os.path.exists(dest_path) and not overwrite:
+            raise ValueError("restore-test dest exists, pass overwrite=True to replace")
+        if overwrite:
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.remove(dest_path + suffix)
+                except OSError:
+                    pass
         try:
-            dst = sqlite3.connect(dest_path)
+            src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
             try:
-                src.backup(dst)
+                src_jobs = src.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+                src_events = src.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                dst = sqlite3.connect(dest_path)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
             finally:
-                dst.close()
-        finally:
-            src.close()
-        restored = Relay(dest_path)
-        st = restored.status()
-        return {"restored_to": dest_path, "integrity": "ok",
-                "jobs": sum(st["jobs"]["by_state"].values()),
-                "events": st["events"]["count"],
-                "daemon_paired": st["daemon"]["paired"],
-                "version": st["version"]}
+                src.close()
+            # Open restored copy directly; no Relay(dest) (its status sweep
+            # would mutate the restored copy).
+            restored = sqlite3.connect(dest_path)
+            try:
+                integrity = restored.execute(
+                    "PRAGMA integrity_check").fetchone()[0]
+                jobs = restored.execute(
+                    "SELECT COUNT(*) FROM jobs").fetchone()[0]
+                events = restored.execute(
+                    "SELECT COUNT(*) FROM events").fetchone()[0]
+                row = restored.execute(
+                    "SELECT paired_at FROM daemon WHERE id=1").fetchone()
+                daemon_paired = bool(row and row[0])
+            finally:
+                restored.close()
+        except sqlite3.DatabaseError as e:
+            raise ValueError(f"restore-test failed: {e}") from e
+        if integrity != "ok":
+            raise ValueError(f"restore-test integrity_check failed: {integrity}")
+        if jobs != src_jobs or events != src_events:
+            raise ValueError(
+                "restore-test count mismatch: "
+                f"source jobs={src_jobs} events={src_events} "
+                f"restored jobs={jobs} events={events}")
+        return {"restored_to": dest_path, "integrity": integrity,
+                "jobs": jobs, "events": events,
+                "daemon_paired": daemon_paired,
+                "version": VERSION}
 
     def maintenance(self):
         before = {suf: (os.path.getsize(self.db_path + suf)
@@ -1005,11 +1173,18 @@ class Relay:
 
     def approve_job(self, job_id):
         with self.lock, self._conn() as c:
-            cur = c.execute(
+            row = c.execute(
+                "SELECT state, approval_status FROM jobs WHERE job_id=?",
+                (job_id,)).fetchone()
+            if row is None:
+                return None
+            if row["approval_status"] != "pending" or row["state"] != "pending":
+                raise ValueError(
+                    "cannot approve job with state "
+                    f"{row['state']} and approval_status {row['approval_status']}")
+            c.execute(
                 "UPDATE jobs SET approval_status='approved', updated_at=? WHERE job_id=?",
                 (now(), job_id))
-            if cur.rowcount == 0:
-                return None
         job = self.get_job(job_id)
         if job and job["approval_required"]:
             self.create_event(
@@ -1020,6 +1195,7 @@ class Relay:
         return job
 
     def reject_job(self, job_id, reason="approval rejected"):
+        scan_secrets(reason or "", "reason")
         with self.lock, self._conn() as c:
             cur = c.execute(
                 """UPDATE jobs SET approval_status='rejected',
@@ -1028,9 +1204,17 @@ class Relay:
                 (reason, now(), job_id))
             if cur.rowcount == 0:
                 return None
-        return self.get_job(job_id)
+        job = self.get_job(job_id)
+        if job:
+            self.create_event(
+                {"kind": "approval", "job_id": job_id,
+                 "body": f"rejected: {job['title']}: {reason or 'approval rejected'}",
+                 "mentions": [job["assignee_id"] or "local:opencode:general"]},
+                author_prefixes=("vm:",), default_author="vm:perihel")
+        return job
 
     def cancel_job(self, job_id, reason="cancelled by muse"):
+        scan_secrets(reason or "", "reason")
         with self.lock, self._conn() as c:
             cur = c.execute(
                 """UPDATE jobs SET state='cancelled', exact_error=?, updated_at=?
@@ -1113,6 +1297,37 @@ class Relay:
         prefix = daemon_namespace_prefix(daemon_agent)
         is_local = daemon_agent.startswith("local:")
         t = now()
+        known_in = spec.get("known_conversations") or []
+        scan_secrets(spec.get("machine") or "", "machine")
+        scan_secrets(spec.get("general_folder") or "", "general_folder")
+        for k in known_in:
+            if isinstance(k, dict):
+                scan_secrets(k.get("title") or "", "conversation title")
+                scan_secrets(k.get("folder") or "", "conversation folder")
+        folders_rejected = []
+        validated_general_folder = spec.get("general_folder")
+        if spec.get("general_folder") is not None:
+            try:
+                validated_general_folder = validate_folder(
+                    spec.get("general_folder"))
+            except ValueError as e:
+                folders_rejected.append(f"invalid general_folder: {e}")
+                validated_general_folder = None
+        validated_conv_folders = {}
+        invalid_conv_ids = set()
+        for k in known_in:
+            if not isinstance(k, dict) or not k.get("conversation_id"):
+                continue
+            cid = k.get("conversation_id")
+            if k.get("folder") is None:
+                validated_conv_folders[cid] = None
+                continue
+            try:
+                validated_conv_folders[cid] = validate_folder(k.get("folder"))
+            except ValueError as e:
+                folders_rejected.append(
+                    f"invalid folder for conversation {cid}: {e}")
+                invalid_conv_ids.add(cid)
         with self.lock, self._conn() as c:
             c.execute(
                 """UPDATE daemon_tokens SET last_heartbeat=?
@@ -1123,7 +1338,7 @@ class Relay:
                        opencode_running=?, general_session_id=?, general_folder=?,
                        busy=?, last_heartbeat=? WHERE id=1""",
                     (spec.get("machine"), int(bool(spec.get("opencode_running"))),
-                     spec.get("general_session_id"), spec.get("general_folder"),
+                     spec.get("general_session_id"), validated_general_folder,
                      int(bool(spec.get("busy"))), t))
             # lease heartbeat: extend active jobs while daemon is alive
             c.execute(
@@ -1134,7 +1349,7 @@ class Relay:
             if is_local:
                 for k in known:
                     cid = k.get("conversation_id")
-                    if not cid:
+                    if not cid or cid in invalid_conv_ids:
                         continue
                     c.execute(
                         """INSERT INTO daemon_conversations
@@ -1143,15 +1358,16 @@ class Relay:
                            ON CONFLICT(conversation_id) DO UPDATE SET
                            session_id=excluded.session_id, folder=excluded.folder,
                            title=excluded.title, last_used=excluded.last_used""",
-                        (cid, k.get("session_id"), k.get("folder"), k.get("title"),
-                         k.get("last_used") or t))
+                        (cid, k.get("session_id"),
+                         validated_conv_folders.get(cid, k.get("folder")),
+                         k.get("title"), k.get("last_used") or t))
             pending = c.execute(
                 "SELECT COUNT(*) n FROM jobs WHERE state='pending'").fetchone()["n"]
             # Identity registry: a daemon may only register identities in
             # its own namespace (local:* / muse:vm:* / vm:*), never human:*
             # or muse:cloud. Author is stamped by channel. Trust is capped
             # at trusted-agent (owner is downgraded).
-            upserted, rejected = [], []
+            upserted, rejected = [], list(folders_rejected)
             presence = "offline"
             if spec.get("opencode_running"):
                 presence = "busy" if spec.get("busy") else "idle"
@@ -1174,7 +1390,7 @@ class Relay:
                     rejected.append(str(e))
                 for k in known:
                     cid = k.get("conversation_id")
-                    if not cid:
+                    if not cid or cid in invalid_conv_ids:
                         continue
                     aid = f"local:opencode:{cid}"
                     try:
@@ -1249,7 +1465,9 @@ class Relay:
                 "daemon_agent": daemon_agent,
                 "agent_id": daemon_agent,
                 "identities_upserted": list(dict.fromkeys(upserted)),
-                "identities_rejected": rejected}
+                "identities_rejected": rejected,
+                "folders_rejected": folders_rejected,
+                "rejected": rejected}
 
     def daemon_status(self):
         with self._conn() as c:
@@ -1351,23 +1569,31 @@ class Relay:
             row = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 return None
-            if row["state"] in ("admitted", "working", "done") \
-                    and row["admission_id"] == admission_id:
-                return self.get_job(job_id)  # idempotent re-admit
-            if row["state"] not in ("claimed", "pending"):
+            if row["state"] in TERMINAL_STATES:
                 raise ValueError(f"cannot admit job in state {row['state']}")
-            c.execute(
-                """UPDATE jobs SET state='admitted', admission_id=?,
-                   lease_expires_at=?, updated_at=? WHERE job_id=?""",
-                (admission_id, t + LEASE_SECONDS, t, job_id))
+            if row["approval_required"] and row["approval_status"] != "approved":
+                raise ValueError("cannot admit job: approval required and not approved")
+            if row["state"] in ("admitted", "working") \
+                    and row["admission_id"] == admission_id:
+                pass  # idempotent re-admit
+            elif row["state"] not in ("claimed", "pending"):
+                raise ValueError(f"cannot admit job in state {row['state']}")
+            else:
+                c.execute(
+                    """UPDATE jobs SET state='admitted', admission_id=?,
+                       lease_expires_at=?, updated_at=? WHERE job_id=?""",
+                    (admission_id, t + LEASE_SECONDS, t, job_id))
         return self.get_job(job_id)
 
     def release(self, job_id, exact_error):
+        scan_secrets(exact_error or "", "exact_error")
         t = now()
         with self.lock, self._conn() as c:
             row = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 return None
+            if row["state"] in TERMINAL_STATES:
+                raise ValueError(f"cannot release job in state {row['state']}")
             attempts = row["attempts"] + 1
             state = "dead" if attempts >= row["max_attempts"] else "pending"
             c.execute(
@@ -1385,11 +1611,19 @@ class Relay:
         job = self.get_job(job_id)
         if not job:
             return None
+        if job["state"] in TERMINAL_STATES:
+            raise ValueError(f"cannot report result for job in state {job['state']}")
+        if job["approval_required"] and job["approval_status"] != "approved":
+            raise ValueError("cannot report result: approval required and not approved")
         if len(spec.get("final_text") or "") > MAX_FINAL_TEXT:
             raise ValueError("final_text too large, use an artifact link")
         scan_secrets(spec.get("final_text") or "", "final_text")
         scan_secrets(spec.get("exact_error") or "", "exact_error")
         scan_secrets(spec.get("files_changed") or [], "files_changed")
+        scan_secrets(spec.get("tests_run") or [], "tests_run")
+        scan_secrets(spec.get("artifact_links") or [], "artifact_links")
+        scan_secrets(spec.get("next_step") or "", "next_step")
+        scan_secrets(spec.get("session_id") or "", "session_id")
         resolved = str(daemon_agent or agent_id or "")
         if resolved:
             # Result author must match the daemon's namespace; the
@@ -1489,6 +1723,9 @@ def make_handler(relay):
                     self.send_header("ETag", tag)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                    if self.headers.get("X-Forwarded-For") or \
+                            self.client_address[0] not in ("127.0.0.1", "::1"):
+                        relay.record_egress(512)
                     return
             else:
                 tag = None
@@ -1620,13 +1857,30 @@ def make_handler(relay):
                     if job:
                         return self._send(200, {"job": job})
                     return self._send(200, {"job": None, "reason": why})
+                # Fail closed at >=95% of the 800MB budget (and at 100%):
+                # nonessential event/bid POSTs are blocked with egress
+                # info. Exempt event kinds alert/approval/status pass, and
+                # daemon heartbeat/claim/result above/below stay essential.
+                mb = re.fullmatch(r"/relay/jobs/([^/]+)/bid", path)
+                egress = relay.egress_status()
+                if egress["pct"] >= EGRESS_POST_BLOCK_PCT:
+                    event_kind = str(spec.get("kind") or "")
+                    if mb or (path == "/relay/events"
+                              and event_kind not in EGRESS_EXEMPT_EVENT_KINDS):
+                        return self._send(429, {
+                            "error": "egress budget 95% reached, "
+                                     "nonessential POST events/bids blocked "
+                                     "until below 95% or next month; "
+                                     "alert/approval/status events and "
+                                     "daemon heartbeat/claim/result still "
+                                     "work",
+                            "egress": egress})
                 if path == "/relay/events":
                     # Daemon channel speaks only within its own namespace.
                     event = relay.create_event(
                         spec, author_prefixes=author_prefixes,
                         default_author=daemon_agent)
                     return self._send(201, event)
-                mb = re.fullmatch(r"/relay/jobs/([^/]+)/bid", path)
                 if mb:
                     ev = relay.bid(
                         mb.group(1),
@@ -1741,6 +1995,7 @@ def relayctl(argv):
     rt = sub.add_parser("restore-test")
     rt.add_argument("--from", dest="src", required=True)
     rt.add_argument("--to", required=True)
+    rt.add_argument("--overwrite", action="store_true")
     asg = sub.add_parser("assign")
     asg.add_argument("job_id")
     asg.add_argument("--assignee-id", required=True)
@@ -1820,7 +2075,7 @@ def _relayctl_run(args, relay):
     elif args.cmd == "backup":
         out = relay.backup_db(args.out)
     elif args.cmd == "restore-test":
-        out = relay.restore_test(args.src, args.to)
+        out = relay.restore_test(args.src, args.to, overwrite=args.overwrite)
     elif args.cmd == "assign":
         out = relay.assign_job(args.job_id, args.assignee_id)
     elif args.cmd == "bid":
