@@ -29,8 +29,10 @@ def format_event(ev):
     etype = str(ev.get("type") or "")
     if etype not in MIRROR_TYPES:
         return None
-    title = str(ev.get("title") or ev.get("job_id") or etype)[:120]
-    body = str(ev.get("text") or ev.get("status") or "")[:600]
+    # Collapse newlines: a forged newline in title/body must not fake
+    # additional mirror lines or types in the outgoing message.
+    title = " ".join(str(ev.get("title") or ev.get("job_id") or etype).split())[:120]
+    body = " ".join(str(ev.get("text") or ev.get("status") or "").split())[:600]
     line = f"[{etype}] {title}"
     if body:
         line += f" — {body}"
@@ -75,47 +77,70 @@ class TelegramMirror:
         self.min_interval_s = min_interval_s
         self.state_path = os.path.join(state_dir, "telegram-mirror-seen.json")
         self.seen = []
+        self.buffer = []  # [(key, text)] persisted; seen marks only after send
         if os.path.exists(self.state_path):
             try:
                 with open(self.state_path, encoding="utf-8") as f:
-                    self.seen = json.load(f) or []
+                    saved = json.load(f)
+                if isinstance(saved, dict):
+                    self.seen = saved.get("seen") or []
+                    self.buffer = [tuple(x) for x in (saved.get("buffer") or [])]
+                elif isinstance(saved, list):  # legacy format: seen only
+                    self.seen = saved
             except Exception:
-                self.seen = []
-        self.buffer = []
+                self.seen, self.buffer = [], []
         self._last_sent = 0.0
 
     def _save(self):
         os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
         with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.seen[-500:], f)
+            json.dump({"seen": self.seen[-500:],
+                       "buffer": [list(x) for x in self.buffer]}, f)
 
     def queue(self, ev):
-        """Queue a mirror event. Returns True if accepted (new, mirrorable)."""
+        """Queue a mirror event. Returns True if accepted (new, mirrorable).
+
+        Seen is marked ONLY after a successful flush; until then the event
+        lives in the persisted buffer, so a crash before send loses nothing
+        and a crash after send cannot re-send (buffer cleared on success).
+        Empty event_id dedupes by content hash of the formatted text.
+        """
         text = format_event(ev)
         if text is None:
             return False
         eid = str(ev.get("event_id") or ev.get("job_id") or "")
-        key = eid + ":" + str(ev.get("type") or "")
-        if eid and key in self.seen:
-            return False
-        self.buffer.append(text)
         if eid:
-            self.seen.append(key)
-            self._save()
+            key = eid + ":" + str(ev.get("type") or "")
+        else:
+            import hashlib
+            key = "hash:" + hashlib.sha256(text.encode()).hexdigest()[:16]
+        if key in self.seen or any(k == key for k, _t in self.buffer):
+            return False
+        self.buffer.append((key, text))
+        self._save()
         return True
 
     def flush(self, now=None):
         """Send buffered events coalesced into one message, rate-limited.
 
         Returns list of message_ids sent (0 or 1). No-op when disabled.
+        A sender exception or a None message_id is a failure: buffer and
+        seen are left untouched so the next flush retries the same events.
         """
         if not self.enabled or not self.buffer:
             return []
         now = time.time() if now is None else now
         if now - self._last_sent < self.min_interval_s:
             return []
-        text = "\n".join(self.buffer)[:MAX_LEN]
-        mid = self.send_fn(self.chat_id, text)
+        text = "\n".join(t for _k, t in self.buffer)[:MAX_LEN]
+        try:
+            mid = self.send_fn(self.chat_id, text)
+        except Exception:
+            return []
+        if mid is None:
+            return []
+        self.seen.extend(k for k, _t in self.buffer)
         self.buffer = []
+        self._save()
         self._last_sent = now
         return [mid]
