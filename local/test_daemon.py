@@ -192,7 +192,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(subs[0]["parent_id"], "local:opencode:general")
         self.assertEqual(subs[0]["color"], general["color"])  # family colour
 
-    def test_current_mode_author_is_general_for_unmapped_cid(self):
+    def test_current_mode_author_is_mapped_cid_after_persist(self):
         oc = FakeOpenCode()
         sid = oc.create_session("general", self.tmp)
         d = make_daemon(self.tmp, oc=oc, current=sid)
@@ -200,7 +200,54 @@ class DaemonTests(unittest.TestCase):
                              "session_mode": "current", "folder": "proj", "timeout_s": 5})
         self.assertEqual(env["status"], "done")
         self.assertEqual(env["conversation_id"], "conv_relay_minted")  # echoed for routing
-        self.assertEqual(env["author_id"], "local:opencode:general")  # registered author
+        # current-mode mapping is now persisted+heartbeat-registered, so the
+        # conversation authors its own result (previously: general fallback)
+        self.assertEqual(env["author_id"], "local:opencode:conv_relay_minted")
+
+    def test_current_mode_persists_mapping_for_later_reuse(self):
+        # Root-cause regression: smoke job was current-mode; its cid was
+        # never persisted, so reuse released unknown_conversation_id.
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "smoke", "conversation_id": "conv_smoke",
+                             "session_mode": "current", "folder": ".", "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        entry = d.conversations.get("conv_smoke")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["session_id"], sid)
+        # later reuse of same cid routes to general session, no release
+        d.relay.calls.clear()
+        env2 = d.process_one({"job_id": "reuse1", "conversation_id": "conv_smoke",
+                              "session_mode": "reuse", "folder": ".", "timeout_s": 5})
+        self.assertEqual(env2["status"], "done")
+        self.assertEqual(env2["author_id"], "local:opencode:conv_smoke")
+
+    def test_reuse_adopts_routing_hint_for_general_session(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "rh1", "conversation_id": "conv_hint",
+                             "session_mode": "reuse", "folder": ".", "timeout_s": 5,
+                             "routing": {"known_conversation": True, "session_id": sid,
+                                         "registered_folder": ".",
+                                         "registered_title": "General"}})
+        self.assertEqual(env["status"], "done")
+        self.assertEqual(d.conversations.get("conv_hint")["session_id"], sid)
+
+    def test_reuse_hint_for_unknown_session_still_releases(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        r = d.process_one({"job_id": "rh2", "conversation_id": "conv_nope",
+                           "session_mode": "reuse", "folder": ".",
+                           "routing": {"session_id": "ses_someone_else"}})
+        self.assertEqual(r["status"], "released")
+        self.assertIn("unknown conversation_id: conv_nope", r["exact_error"])
+
+    def test_release_backoff_sequence(self):
+        delays = [dm.release_backoff_delay(n) for n in range(1, 8)]
+        self.assertEqual(delays, [10, 20, 40, 80, 160, 300, 300])
 
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")

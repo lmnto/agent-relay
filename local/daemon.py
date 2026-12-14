@@ -63,6 +63,17 @@ def resolve_folder(root: str, rel: str, create: bool = False) -> str:
     return str(target)
 
 
+def release_backoff_delay(consecutive_releases: int) -> int:
+    """Seconds to wait before claiming again after a release.
+
+    10, 20, 40, 80, 160, then 300s cap. Prevents a deterministic routing
+    error from burning the server's max_attempts (5) in seconds; the job
+    reaches dead-letter over minutes, leaving room for a fix or a human.
+    """
+    n = max(1, int(consecutive_releases))
+    return min(10 * (2 ** (n - 1)), 300)
+
+
 def deterministic_admission_id(job_id: str, conversation_id: str, session_id: str) -> str:
     h = hashlib.sha256(f"{job_id}:{conversation_id}:{session_id}".encode()).hexdigest()
     return "msg_" + h[:26]
@@ -214,15 +225,41 @@ class Daemon:
             sid = self.cfg.get("current_session_id")
             if not sid:
                 raise JobError("session_mode=current but no current session registered locally")
+            # Persist the mapping (root-cause fix): a current-mode job's
+            # conversation_id must become known locally so a later reuse
+            # job for the same identifier routes instead of releasing.
+            if cid and not self.conversations.get(cid):
+                self.conversations.put(cid, sid, folder_rel,
+                                       title=job.get("title") or self.cfg.get("general_title") or "relay:current")
             entry = self.conversations.get(cid) if cid else None
             return cid or "current", sid, folder_rel, entry
 
         folder_abs = resolve_folder(root, folder_rel, create=bool(job.get("create_folder")))
 
+        def adopt_hint():
+            """Relay routing hint adoption: only when hint session is the
+            general session or an already-mapped session. Never guess."""
+            hint = job.get("routing") or {}
+            hs = hint.get("session_id")
+            if not hs:
+                return None
+            known_sids = {self.cfg.get("current_session_id")} | {
+                e.get("session_id") for e in self.conversations.data.values()}
+            if hs not in known_sids:
+                return None
+            reg_folder = hint.get("registered_folder") or folder_rel
+            if os.path.normpath(reg_folder) != os.path.normpath(folder_rel) \
+                    and folder_rel not in (".", ""):
+                raise JobError(f"folder mismatch for conversation {cid}: "
+                               f"mapped={reg_folder} job={folder_rel}")
+            self.conversations.put(cid, hs, reg_folder,
+                                   title=hint.get("registered_title") or f"relay:{cid}")
+            return self.conversations.get(cid)
+
         if mode == "reuse":
             if not cid:
                 raise JobError("session_mode=reuse requires conversation_id")
-            entry = self.conversations.get(cid)
+            entry = self.conversations.get(cid) or adopt_hint()
             if not entry:
                 raise JobError(f"unknown conversation_id: {cid}")
             if os.path.normpath(os.path.join(root, entry["folder_rel"])) != os.path.normpath(folder_abs):
@@ -237,6 +274,10 @@ class Daemon:
             if os.path.normpath(os.path.join(root, entry["folder_rel"])) != os.path.normpath(folder_abs):
                 raise JobError(f"conversation_id {cid} already mapped to a different folder")
             return cid, entry["session_id"], folder_rel, entry
+        if cid:
+            entry = adopt_hint()
+            if entry:
+                return cid, entry["session_id"], folder_rel, entry
         if not cid:
             cid = uuid.uuid4().hex
         sid = self.oc.create_session(f"relay:{cid}", folder_abs)
@@ -477,6 +518,7 @@ class Daemon:
 
     def run(self, max_jobs=None):
         done = 0
+        releases = {}  # job_id -> consecutive release count this run
         while max_jobs is None or done < max_jobs:
             try:
                 self.relay.heartbeat(self.heartbeat_payload())
@@ -485,8 +527,18 @@ class Daemon:
             job = self.relay.claim_next(25)
             if not job:
                 continue
-            self.process_one(job)
+            result = self.process_one(job)
             done += 1
+            if result.get("status") == "released":
+                # Backoff before claiming again: a deterministic routing
+                # error (unknown reuse) must not burn server attempts in
+                # seconds. Exponential 10s..300s cap per consecutive release.
+                n = releases.get(job["job_id"], 0) + 1
+                releases[job["job_id"]] = n
+                delay = release_backoff_delay(n)
+                time.sleep(delay)
+            else:
+                releases.pop(job["job_id"], None)
         return done
 
 
