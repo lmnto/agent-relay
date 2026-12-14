@@ -77,9 +77,12 @@ def collect_state(cfg):
                 if not isinstance(c, dict):
                     c = {"conversation_id": c, "session_id": None, "folder": None, "title": c}
                 e = local_map.get(c.get("conversation_id")) or {}
-                c.setdefault("session_id", e.get("session_id"))
-                c.setdefault("folder", e.get("folder_rel"))
-                c.setdefault("title", e.get("title"))
+                if not c.get("session_id"):
+                    c["session_id"] = e.get("session_id")
+                if not c.get("folder"):
+                    c["folder"] = e.get("folder_rel")
+                if not c.get("title") or c.get("title") == c.get("conversation_id"):
+                    c["title"] = e.get("title") or c.get("title")
                 norm.append(c)
             p["conversations"] = norm
         try:
