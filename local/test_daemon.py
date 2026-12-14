@@ -45,7 +45,8 @@ class FakeOpenCode:
 
 
 def make_daemon(tmp, oc=None, current=None):
-    cfg = {"root": tmp, "state_dir": os.path.join(tmp, ".state")}
+    cfg = {"root": tmp, "state_dir": os.path.join(tmp, ".state"),
+           "result_poll_seconds": 0.05, "result_settle_seconds": 0.1}
     if current:
         cfg["current_session_id"] = current
     os.makedirs(cfg["state_dir"], exist_ok=True)
@@ -248,6 +249,42 @@ class DaemonTests(unittest.TestCase):
     def test_release_backoff_sequence(self):
         delays = [dm.release_backoff_delay(n) for n in range(1, 8)]
         self.assertEqual(delays, [10, 20, 40, 80, 160, 300, 300])
+
+    def test_long_turn_interim_text_is_not_final(self):
+        # Regression: intermediate assistant messages have time.completed of
+        # their own. Result must wait for turn end + settle, take LAST text.
+        import time as _t
+        class LongTurn(FakeOpenCode):
+            def __init__(self):
+                super().__init__()
+                self.polls = 0
+                self.sid = None
+            def admit_synthetic(self, sid, text, adm_id):
+                self.sid = sid
+                self.admits.append((sid, text, adm_id))
+                return {"id": adm_id, "time": {"created": 1000}}
+            def session_active(self):
+                return {self.sid: {"type": "running"}} if self.polls < 3 else {}
+            def list_messages(self, sid):
+                self.polls += 1
+                interim = {"type": "assistant", "id": "m1",
+                           "time": {"created": 2000, "completed": 2100},
+                           "content": [{"type": "text", "text": "INTERIM status"}]}
+                if self.polls < 3:
+                    return [interim]
+                final = {"type": "assistant", "id": "m2",
+                         "time": {"created": 3000, "completed": 3100},
+                         "content": [{"type": "text", "text": "FINAL verdict"}]}
+                return [interim, final]
+        oc = LongTurn()
+        d = make_daemon(self.tmp, oc=oc, current="ses_general")
+        d.cfg["result_poll_seconds"] = 0.05
+        d.cfg["result_settle_seconds"] = 0.15
+        env = d.process_one({"job_id": "long1", "conversation_id": "clong",
+                             "session_mode": "new", "folder": "proj", "timeout_s": 10})
+        self.assertEqual(env["status"], "done")
+        self.assertEqual(env["final_text"], "FINAL verdict")
+        self.assertGreaterEqual(oc.polls, 3)
 
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")

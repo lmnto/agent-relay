@@ -453,10 +453,33 @@ class Daemon:
         self.relay.post_result(job_id, envelope)
         return envelope
 
+    def _session_running(self, sid):
+        """True/False from /api/session/active; None when unknown (no such API)."""
+        fn = getattr(self.oc, "session_active", None)
+        if fn is None:
+            return None
+        try:
+            active = fn() or {}
+        except Exception:
+            return None
+        return sid in active and active[sid].get("type") == "running"
+
     def wait_for_result(self, job, sid, admission_id, admitted_after_ms=0, conversation_id=None):
+        """Wait for the session TURN to finish, then take its LAST assistant text.
+
+        Interim assistant messages in a long turn carry time.completed of
+        their own, so first-completed-text is not final. A result is only
+        captured when (a) the session is no longer running (or running-state
+        is unknown), and (b) the last text has been stable for the settle
+        window. JSON envelopes are parsed only from that final text.
+        """
         timeout = int(job.get("timeout_s", EXEC_TIMEOUT_SECS))
+        settle = float(self.cfg.get("result_settle_seconds", 2))
+        poll = float(self.cfg.get("result_poll_seconds", 2))
         deadline = time.time() + timeout
         last_lease_hb = time.time()
+        stable_key = None
+        stable_since = time.time()
         while time.time() < deadline:
             if time.time() - last_lease_hb > 60:
                 try:
@@ -480,33 +503,40 @@ class Daemon:
                     if p.get("type") == "text" and p.get("text"):
                         texts.append(p["text"])
             if texts:
-                final = texts[-1]
-                cid = conversation_id or job.get("conversation_id")
-                env = {"job_id": job["job_id"], "admission_id": admission_id,
-                       "conversation_id": cid, "session_id": sid,
-                       "folder": job.get("folder", "."),
-                       "author_id": self.result_author_id(cid),
-                       "status": "done",
-                       "final_text": final, "files_changed": [], "tests_run": [],
-                       "exact_error": None, "artifact_links": [], "next_step": None}
-                try:
-                    parsed = json.loads(final)
-                    if isinstance(parsed, dict) and "final_text" in parsed:
-                        keep = {k: env[k] for k in ("job_id", "admission_id", "conversation_id",
-                                                   "session_id", "folder", "author_id")}
-                        env.update(parsed); env.update(keep)
-                        env["status"] = parsed.get("status", "done")
-                except Exception:
-                    pass
-                # normalize tests_run to protocol [{name, result}]
-                env["tests_run"] = [
-                    t if isinstance(t, dict) else {"name": str(t), "result": "pass"}
-                    for t in (env.get("tests_run") or [])]
-                env.setdefault("artifact_links", [])
-                env.setdefault("job_id", job["job_id"])
-                env["admission_id"] = admission_id
-                return env
-            time.sleep(2)
+                key = hashlib.sha256(texts[-1].encode()).hexdigest() + f":{len(texts)}"
+                if key != stable_key:
+                    stable_key = key
+                    stable_since = time.time()
+                running = self._session_running(sid)
+                settled = (time.time() - stable_since) >= settle
+                if (running is False or running is None) and settled:
+                    final = texts[-1]
+                    cid = conversation_id or job.get("conversation_id")
+                    env = {"job_id": job["job_id"], "admission_id": admission_id,
+                           "conversation_id": cid, "session_id": sid,
+                           "folder": job.get("folder", "."),
+                           "author_id": self.result_author_id(cid),
+                           "status": "done",
+                           "final_text": final, "files_changed": [], "tests_run": [],
+                           "exact_error": None, "artifact_links": [], "next_step": None}
+                    try:
+                        parsed = json.loads(final)
+                        if isinstance(parsed, dict) and "final_text" in parsed:
+                            keep = {k: env[k] for k in ("job_id", "admission_id", "conversation_id",
+                                                        "session_id", "folder", "author_id")}
+                            env.update(parsed); env.update(keep)
+                            env["status"] = parsed.get("status", "done")
+                    except Exception:
+                        pass
+                    # normalize tests_run to protocol [{name, result}]
+                    env["tests_run"] = [
+                        t if isinstance(t, dict) else {"name": str(t), "result": "pass"}
+                        for t in (env.get("tests_run") or [])]
+                    env.setdefault("artifact_links", [])
+                    env.setdefault("job_id", job["job_id"])
+                    env["admission_id"] = admission_id
+                    return env
+            time.sleep(poll)
         cid = conversation_id or job.get("conversation_id")
         return {"job_id": job["job_id"], "admission_id": admission_id,
                 "conversation_id": cid, "session_id": sid, "folder": job.get("folder", "."),
