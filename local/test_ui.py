@@ -146,6 +146,12 @@ class UiServerTests(unittest.TestCase):
         self.assertEqual(h["daemons"][0]["agent_id"], "local:opencode:general")
         self.assertEqual(calls["n"], 1)
 
+    def test_ping_local_liveness_no_relay(self):
+        code, resp = self.call("/api/ping-local")
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["service"], "project-view")
+
     def test_todo_endpoint_gate_and_add(self):
         code, resp = self.call("/api/todo", {"author_id": "muse:cloud", "text": "x"})
         self.assertEqual(code, 403)

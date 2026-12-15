@@ -25,6 +25,8 @@ import tasks as tsk
 from bus_relay_bridge import parse_bus_history
 
 LOCAL_EVENTS = []  # in-memory pings when bus unavailable
+import time as _time_mod
+_STARTED_AT = _time_mod.time()
 
 _RELAY_CLIENT = None
 _EVENT_CURSOR = 0
@@ -567,6 +569,11 @@ class Handler(BaseHTTPRequestHandler):
                         "identities": identities_view(self.cfg),
                         "health": health_summary(self.cfg),
                         "tasks": tasks_summary(self.cfg)})
+        elif self.path.startswith("/api/ping-local"):
+            import time as _t
+            self._json({"ok": True, "service": "project-view",
+                        "uptime_s": round(_t.time() - _STARTED_AT, 1),
+                        "time": int(_t.time())})
         elif self.path.startswith("/api/capabilities"):
             self._json({"capabilities": capability_cards(self.cfg)})
         elif self.path.startswith("/api/tasks"):
