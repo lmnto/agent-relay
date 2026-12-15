@@ -146,6 +146,16 @@ class UiServerTests(unittest.TestCase):
         self.assertEqual(h["daemons"][0]["agent_id"], "local:opencode:general")
         self.assertEqual(calls["n"], 1)
 
+    def test_todo_endpoint_gate_and_add(self):
+        code, resp = self.call("/api/todo", {"author_id": "muse:cloud", "text": "x"})
+        self.assertEqual(code, 403)
+        code, resp = self.call("/api/todo", {"author_id": "human:manto",
+                                             "text": "friday quota ping", "due_at": 1797570000})
+        self.assertEqual(code, 200)
+        self.assertTrue(resp["record"]["id"].startswith("todo_"))
+        code, st = self.call("/api/state")
+        self.assertTrue(any(t["text"] == "friday quota ping" for t in st["tasks"]["todos"]))
+
     def test_contrast_main_text_pairs(self):
         self.assertGreaterEqual(contrast("#1a1a1a", "#ffffff"), 4.5)
         self.assertGreaterEqual(contrast("#47514b", "#ffffff"), 4.5)

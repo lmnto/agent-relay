@@ -37,6 +37,27 @@ class TaskTreeTests(unittest.TestCase):
         self.assertIn("no auto-reassign", n["note"])
 
 
+class TodoTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.store = tsk.TaskStore(self.tmp)
+
+    def test_crud_overdue_and_sort(self):
+        a = self.store.add_todo("later", due_at=2000, author="human:manto")
+        b = self.store.add_todo("past due", due_at=500, author="human:manto")
+        todos = self.store.list_todos(now=1000.0)
+        self.assertEqual([t["id"] for t in todos], [b["id"], a["id"]])  # by due
+        self.assertTrue(todos[0]["overdue"])
+        self.assertFalse(todos[1]["overdue"])
+        self.store.set_todo_done(b["id"], True)
+        self.assertFalse(self.store.list_todos(now=1000.0)[0]["overdue"])  # done clears
+        self.assertTrue(self.store.delete_todo(a["id"]))
+
+    def test_empty_text_rejected(self):
+        with self.assertRaises(ValueError):
+            self.store.add_todo("   ")
+
+
 class ApprovalGateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

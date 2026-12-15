@@ -266,7 +266,8 @@ def capability_cards(cfg):
 
 
 def tasks_summary(cfg):
-    store = tsk.TaskStore(cfg["state_dir"]).data
+    task_store = tsk.TaskStore(cfg["state_dir"])
+    store = task_store.data
     subs = store.get("subtasks", {})
     tree = []
     for s in subs.values():
@@ -275,6 +276,7 @@ def tasks_summary(cfg):
                      "job_id": s.get("job_id")})
     return {"subtasks": tree, "approvals": list(store.get("approvals", {}).values()),
             "assignments": store.get("assignments", [])[-10:],
+            "todos": task_store.list_todos(),
             "bid_notices": store.get("bid_notices", [])[-10:]}
 
 
@@ -330,7 +332,10 @@ label{font-size:13px;color:var(--mut);align-self:center}
 </style></head><body>
 <div class="wrap">
 <aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Conversations</h2><div id="tree"></div>
-<h2>Identities</h2><div id="idents"></div><h2>Health</h2><div id="health"></div><h2>Tasks</h2><div id="tasks"></div></aside>
+<h2>Identities</h2><div id="idents"></div><h2>Health</h2><div id="health"></div><h2>Tasks</h2><div id="tasks"></div><h2>Schedule</h2><div id="todos"></div>
+<form id="todoform"><input id="todotext" type="text" placeholder="Todo" aria-label="Todo text" style="width:100%">
+<input id="tododue" type="datetime-local" aria-label="Due">
+<button type="submit">Add</button></form></aside>
 <main><h1 id="ptitle">agent-bus</h1><div id="relaybanner" class="card" style="display:none;border-color:var(--ink)"></div><div id="thread"></div>
 <form id="compose"><label for="picker">From</label>
 <select id="picker"><option value="human:manto" selected>Man To</option>
@@ -446,6 +451,18 @@ async function refresh(){
   (tk.approvals||[]).forEach(function(a){
     var d=el("div","conv"); d.appendChild(el("b",null,a.job_id));
     d.appendChild(el("div","meta",a.state+" "+(a.decided_by||""))); tasksEl.appendChild(d); });
+  var todosEl=document.getElementById("todos"); todosEl.textContent="";
+  (tk.todos||[]).forEach(function(t){
+    var d=el("div","conv");
+    var cb=document.createElement("input"); cb.type="checkbox"; cb.checked=!!t.done;
+    cb.addEventListener("change",function(){
+      fetch("/api/todo",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({action:"toggle",id:t.id,done:cb.checked,
+          author_id:document.getElementById("picker").value})}).then(function(){pollNow();}); });
+    d.appendChild(cb); d.appendChild(el("b",null,t.text));
+    var meta=(t.due_at?"due "+new Date(t.due_at*1000).toLocaleString():"")+(t.overdue?" OVERDUE":"");
+    if(meta) d.appendChild(el("div","meta",meta));
+    todosEl.appendChild(d); });
   var th=document.getElementById("thread"); th.textContent="";
   var byId={}; st.identities.forEach(function(x){byId[x.agent_id]=x;});
   st.events.slice(-60).forEach(function(ev){ var card=el("div","card");
@@ -476,6 +493,15 @@ document.getElementById("compose").addEventListener("submit", async function(e){
             text:document.getElementById("text").value};
   var r=await (await fetch("/api/ping",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
   document.getElementById("pingresult").textContent=r.ok?r.delivered_via||"sent":(r.error||"failed"); pollNow(); });
+document.getElementById("todoform").addEventListener("submit", async function(e){ e.preventDefault();
+  var txt=document.getElementById("todotext").value.trim(); if(!txt) return;
+  var dueRaw=document.getElementById("tododue").value;
+  var due=dueRaw?new Date(dueRaw).getTime()/1000:null;
+  await fetch("/api/todo",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({action:"add",text:txt,due_at:due,
+      author_id:document.getElementById("picker").value})});
+  document.getElementById("todotext").value=""; document.getElementById("tododue").value="";
+  pollNow(); });
 var pollTimer=null, idleTier=0, lastSig="";
 var TIERS=[3000,10000,30000,60000];
 function schedule(){ clearTimeout(pollTimer);
@@ -562,6 +588,30 @@ class Handler(BaseHTTPRequestHandler):
         if author not in ("human:manto", "computer:manto", "phone:manto"):
             return self._json({"ok": False, "error": f"channel cannot stamp author {author!r}"}, 403)
         store = tsk.TaskStore(self.cfg["state_dir"])
+        if self.path == "/api/todo":
+            action = str(req.get("action") or "add")
+            if action == "toggle":
+                try:
+                    rec = store.set_todo_done(str(req.get("id") or ""),
+                                               bool(req.get("done", True)))
+                except KeyError:
+                    return self._json({"ok": False, "error": "unknown todo id"}, 400)
+                return self._json({"ok": True, "record": rec})
+            if action == "delete":
+                return self._json({"ok": True,
+                                   "deleted": store.delete_todo(str(req.get("id") or ""))})
+            due = req.get("due_at")
+            if isinstance(due, str) and due:
+                try:
+                    from datetime import datetime
+                    due = datetime.fromisoformat(due).timestamp()
+                except Exception:
+                    return self._json({"ok": False, "error": "bad due_at"}, 400)
+            try:
+                rec = store.add_todo(req.get("text") or "", due_at=due, author=author)
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._json({"ok": True, "record": rec})
         if self.path == "/api/assign":
             assignee = str(req.get("assignee") or "local:opencode:general")[:200]
             text = str(req.get("text") or "")[:4000]
@@ -589,14 +639,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True, "record": rec, "event": ev})
 
     def do_POST(self):
-        if self.path not in ("/api/ping", "/api/assign", "/api/bid-notice", "/api/approve"):
+        if self.path not in ("/api/ping", "/api/assign", "/api/bid-notice", "/api/approve", "/api/todo"):
             return self._json({"ok": False, "error": "not found"}, 404)
         n = int(self.headers.get("Content-Length", 0))
         try:
             req = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             return self._json({"ok": False, "error": "bad json"}, 400)
-        if self.path in ("/api/assign", "/api/bid-notice", "/api/approve"):
+        if self.path in ("/api/assign", "/api/bid-notice", "/api/approve", "/api/todo"):
             return self._task_post(req)
         # Channel stamp: manual browser typing defaults human:manto; picker may
         # only choose human/human-device identities (UI offers only those).

@@ -21,7 +21,7 @@ class TaskStore:
     def __init__(self, state_dir):
         self.path = os.path.join(state_dir, "tasks.json")
         self.data = {"assignments": [], "bid_notices": [], "subtasks": {},
-                     "approvals": {}}
+                     "approvals": {}, "todos": []}
         if os.path.exists(self.path):
             try:
                 with open(self.path, encoding="utf-8") as f:
@@ -140,6 +140,44 @@ class TaskStore:
         rec["decided_at"] = time.time()
         self.save()
         return rec
+
+    # ------------------------------------------------------------ schedule/todo
+    def add_todo(self, text, due_at=None, author="human:manto"):
+        text = str(text or "").strip()[:300]
+        if not text:
+            raise ValueError("empty todo text")
+        tid = "todo_" + hashlib.sha256(
+            f"{text}|{due_at}|{time.time()}".encode()).hexdigest()[:12]
+        rec = {"id": tid, "text": text, "due_at": due_at, "done": False,
+               "author": author, "ts": time.time()}
+        self.data.setdefault("todos", []).append(rec)
+        self.save()
+        return rec
+
+    def set_todo_done(self, todo_id, done=True):
+        for rec in self.data.get("todos", []):
+            if rec["id"] == todo_id:
+                rec["done"] = bool(done)
+                self.save()
+                return rec
+        raise KeyError(todo_id)
+
+    def delete_todo(self, todo_id):
+        before = len(self.data.get("todos", []))
+        self.data["todos"] = [t for t in self.data.get("todos", []) if t["id"] != todo_id]
+        self.save()
+        return len(self.data["todos"]) < before
+
+    def list_todos(self, now=None):
+        now = time.time() if now is None else now
+        out = []
+        for rec in self.data.get("todos", []):
+            due = rec.get("due_at")
+            item = dict(rec)
+            item["overdue"] = bool(due is not None and not rec.get("done") and due < now)
+            out.append(item)
+        out.sort(key=lambda t: (t["due_at"] is None, t["due_at"] or 0, t["ts"]))
+        return out
 
     def approval_valid(self, job_id):
         rec = self.data["approvals"].get(job_id)
