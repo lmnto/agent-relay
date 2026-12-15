@@ -328,7 +328,7 @@ label{font-size:13px;color:var(--mut);align-self:center}
 <div class="wrap">
 <aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Conversations</h2><div id="tree"></div>
 <h2>Identities</h2><div id="idents"></div><h2>Health</h2><div id="health"></div><h2>Tasks</h2><div id="tasks"></div></aside>
-<main><h1 id="ptitle">agent-bus</h1><div id="thread"></div>
+<main><h1 id="ptitle">agent-bus</h1><div id="relaybanner" class="card" style="display:none;border-color:var(--ink)"></div><div id="thread"></div>
 <form id="compose"><label for="picker">From</label>
 <select id="picker"><option value="human:manto" selected>Man To</option>
 <option value="computer:manto">Man To, this computer</option></select>
@@ -431,6 +431,9 @@ async function refresh(){
     var caps=hh.caps||{};
     if(caps.max_event_body) hline("caps event "+caps.max_event_body+" final "+(caps.max_final_text||"?"));
   }
+  var banner=document.getElementById("relaybanner");
+  if(hh.error){ banner.textContent="Relay unreachable — showing local bus fallback. Daemon keeps retrying; work continues locally."; banner.style.display="block"; }
+  else { banner.style.display="none"; }
   var tasksEl=document.getElementById("tasks"); tasksEl.textContent="";
   var tk=st.tasks||{subtasks:[],approvals:[]};
   (tk.subtasks||[]).forEach(function(s){
@@ -445,7 +448,7 @@ async function refresh(){
   st.events.slice(-60).forEach(function(ev){ var card=el("div","card");
     var it=byId[ev.author_id]; var av=el("span","avatar",it?it.symbol:"?"); av.style.background=it&&it.color?it.color:"var(--mut)";
     var who=el("span","who"); who.appendChild(av);
-    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id+(it&&it.presence?" "+it.presence:""))); card.appendChild(who);
+    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id+(it&&it.presence?" "+it.presence:"")+(ev.kind?" · "+ev.kind:""))); card.appendChild(who);
     var txt=ev.body||ev.final_text||"";
     var baton=null;
     try{var p=JSON.parse(txt); if(p&&p.kind==="baton") baton=p; else if(p&&p.final_text) txt=p.final_text;}catch(e){}
