@@ -53,7 +53,7 @@ def fetch_events_incremental(cfg):
     global _EVENT_CURSOR, _EVENT_CACHE
     evs = []
     try:
-        for _ in range(4):  # cold-start catch-up pages; steady-state is 1 page
+        for _ in range(20):  # cold-start catch-up to head; steady-state is 1 page
             page = relay_client(cfg).list_events(since=_EVENT_CURSOR, limit=50) or []
             evs.extend(page)
             if len(page) < 50:
@@ -82,7 +82,8 @@ def bus_history(cfg):
     if not os.path.exists(bus):
         return []
     try:
-        out = subprocess.run([bus, "history", "--room", "#muse:verify"],
+        out = subprocess.run([bus, "history", "--room", "#muse:verify",
+                              "--since", "0", "--limit", "200"],
                              capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=8).stdout
     except Exception:

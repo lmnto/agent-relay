@@ -214,8 +214,14 @@ class RelayClient:
             self.base + path, data=data, method=method, headers=self._headers())
         with self._open(req, timeout=timeout) as r:
             raw = self._decode(r, r.read())
-            self.stats["notes"].append((method, path.split("?")[0], r.status, len(raw)))
+            self._note(method, path.split("?")[0], r.status, len(raw))
             return json.loads(raw) if raw else {}
+
+    def _note(self, method, path, status, nbytes):
+        notes = self.stats["notes"]
+        notes.append((method, path, status, nbytes))
+        if len(notes) > 1000:  # bounded: long-running daemons must not grow RAM
+            del notes[: len(notes) - 1000]
 
     def register_pairing(self, code, machine=""):
         return self._call("POST", "/relay/pair",
@@ -263,13 +269,13 @@ class RelayClient:
         try:
             with self._open(req, timeout=15) as r:
                 raw = self._decode(r, r.read())
-                self.stats["notes"].append(("GET", "/relay/events", r.status, len(raw)))
+                self._note("GET", "/relay/events", r.status, len(raw))
                 etag = r.headers.get("ETag")
                 if etag:
                     self._events_etag, self._events_etag_path = etag, path
                 return json.loads(raw).get("events") or [] if raw else []
         except urllib.error.HTTPError as e:
-            self.stats["notes"].append(("GET", "/relay/events", e.code, 0))
+            self._note("GET", "/relay/events", e.code, 0)
             if e.code == 304:
                 return []
             if e.code == 410:

@@ -250,8 +250,13 @@ class Bridge:
         return True
 
     def _poll_bus_room(self, room, cursor_key, relay_kind):
-        msgs = parse_bus_history(self.bus_run("history", "--room", room))
         cursor = self.state.get(cursor_key)
+        if isinstance(cursor, int):
+            # Incremental: only new messages since cursor (local bus, cheap).
+            msgs = parse_bus_history(self.bus_run(
+                "history", "--room", room, "--since", str(cursor), "--limit", "100"))
+        else:  # first sight: seed from full recent history below
+            msgs = parse_bus_history(self.bus_run("history", "--room", room))
         if cursor is None:  # first sight: seed to head, forward nothing old
             self.state[cursor_key] = max([m["seq"] for m in msgs], default=0)
             self.save()

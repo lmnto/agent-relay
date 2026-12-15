@@ -54,4 +54,12 @@ if (Test-Path $bridgePy) {
     Write-Host "bus listener started (#muse:verify -> session $cfgSid)"
   }
 }
+$httpRunning = Get-CimInstance Win32_Process |
+  Where-Object { $_.Name -eq 'bus.exe' -and $_.CommandLine -like '*http*' -and $_.CommandLine -like '*47115*' }
+$tokFile = "$env:USERPROFILE\.agent-bus\http-muse-verify.token"
+if (-not $httpRunning -and (Test-Path $tokFile)) {
+  $tok = (Get-Content $tokFile -Raw).Trim()
+  Start-Process -FilePath "$busDir\bus.exe" -ArgumentList @("http","--room","#muse:verify","--http-port","47115","--token",$tok) -WindowStyle Hidden -RedirectStandardOutput "$env:USERPROFILE\.agent-bus\http-muse-verify.log" -RedirectStandardError "$env:USERPROFILE\.agent-bus\http-muse-verify.err.log"
+  Write-Host "bus http page started (47115, #muse:verify)"
+}
 Write-Host "stack OK"
