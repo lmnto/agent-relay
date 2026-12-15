@@ -1,7 +1,9 @@
 # Cloudflare Worker mailbox relay, plan and code
 
 Status: code prepared, tests pass, NOT deployed. No secrets in repo.
-Deploy needs Man To approval and his Cloudflare account. Free plan only.
+Deploy target is Muse own Cloudflare account (Google lmntofu@gmail.com,
+GitHub lmnto), free plan only. Never a Man To account. Full deploy
+notes, http/workers.dev issue, wrangler and Workers Builds: DEPLOY.md.
 
 Why: Perihel GCP VM closed after HK$0.01 egress. Relay on Muse VM binds
 loopback 127.0.0.1:47120, local Windows daemon cannot reach it. Worker
@@ -17,10 +19,10 @@ mailbox is reachable from both sides, no VM egress, no tunnel into Muse VM.
 - No D1: workable, but claim needs conditional UPDATE ... WHERE state=
   'pending' plus retry, and every poll is a query. DO is simpler and its
   free quotas match D1 rows anyway.
-- State is one JSON value in DO storage, saved after each mutation.
-  Mailbox scale is tens of jobs, thousands of events max. Events pruned
-  at 20,000. If state ever passes a few MB, split jobs/events into DO
-  SQLite tables, protocol unchanged.
+- State lives in DO SQLite rows (src/storage.js), one row per job/event/
+  identity/token/heartbeat, diff saves write only changed rows. The
+  old single JSON value would hit the 128 KiB DO value cap. Events
+  pruned at 20,000. Requests serialized in the DO, no save races.
 
 ## Free tier budget, checked 2026-12-15
 
@@ -84,25 +86,26 @@ daemon generates, Worker stores SHA-256 hash only.
 3. Import once, verify status counts, heartbeat from both daemons,
    proof job local and Muse VM, then retire loopback relay to standby.
 
-## Deploy steps, after approval only
+## Deploy steps
 
-1. Man To Cloudflare account, Workers Free, no paid plan, no card link
-   beyond what account already has. Confirm plan shows Free.
-2. wrangler deploy from this folder. wrangler secret put ADMIN_TOKEN_HASH.
-3. Import or fresh start, pair local daemon, update local config
-   relay_base_url, restart daemon single instance.
-4. Proof: health, heartbeat fresh, claim proof job, result done, events
-   cursor, status usage_today small. Screenshot UI relay status green.
-5. Rollback: point daemon relay_base_url back, Worker keeps state,
-   nothing else touched. Perihel stays TERMINATED either way.
+See DEPLOY.md. Short form: Workers Builds on lmntofu account connected
+to lmnto/agent-relay, root directory worker, deploy command
+npx wrangler deploy, or CLI wrangler with lmntofu API token. Verify
+wrangler whoami is lmntofu before deploying, abort on any Man To
+account. relay_base_url must be https workers.dev URL, plain http is
+the "http not enabled" failure. Secret ADMIN_TOKEN_HASH after first
+deploy, pair daemons, proof job both ways, rollback is config only.
 
 ## Files
 
 - src/core.js, pure mailbox state machine, no Cloudflare APIs
+- src/storage.js, DO SQLite row layout and diff saves
 - src/index.js, Worker front door plus RelayMailbox Durable Object
-- test/core.test.mjs, 9 tests: pairing, lifecycle, lease, dead letter,
-  approval, events dedupe, guards, quota, import
+- test/core.test.mjs plus test/storage.test.mjs, 11 tests
 - scripts/export-relay-db.py, relay.db to import JSON
-- wrangler.toml, free plan, one SQLite DO binding
+- wrangler.jsonc, only config, free plan, one SQLite DO binding,
+  workers_dev true, preview_urls false
+- package.json, wrangler pinned for Workers Builds, test/deploy scripts
+- DEPLOY.md, deploy notes and proof checklist
 
-Run tests: node --test test/core.test.mjs
+Run tests: npm test

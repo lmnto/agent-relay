@@ -1,0 +1,27 @@
+{
+  // Agent relay mailbox. Free plan only, never enable Workers Paid.
+  // Account: Muse own Cloudflare account (Google lmntofu@gmail.com).
+  // Never deploy this to a Man To account (tototofu123 / mtlaiaa25).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agent-relay-mailbox",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  // workers.dev is the only public route, and it is HTTPS only.
+  // relay_base_url must be https://agent-relay-mailbox.<subdomain>.workers.dev
+  // Plain http:// is the "http not enabled" failure. Adding any "routes"
+  // later flips workers_dev default to false, so keep this explicit.
+  "workers_dev": true,
+  // No public preview/version URLs. Production workers.dev only.
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  // Single SQLite-backed Durable Object = mailbox, single writer.
+  // No D1, no KV: KV free writes cap 1,000/day, heartbeat alone eats it.
+  // SQLite backend is the only DO kind allowed on Workers Free, so the
+  // migration must say new_sqlite_classes, never new_classes.
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "RelayMailbox" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RelayMailbox"] }
+  ]
+}

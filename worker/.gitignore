@@ -1,0 +1,6 @@
+.wrangler/
+.dev.vars
+.dev.vars.*
+.secrets/
+node_modules/
+worker-bundle.js
