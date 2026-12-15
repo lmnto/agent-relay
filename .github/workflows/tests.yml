@@ -1,0 +1,29 @@
+name: tests
+
+# Free for public repos: ubuntu-latest only, no secrets, no paid runners.
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Local suite
+        run: python -m unittest discover -s local -p "test_*.py" -v
+      - name: Relay suite
+        run: python -m unittest discover -s tests -v
