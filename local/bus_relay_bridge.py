@@ -261,6 +261,16 @@ class Bridge:
             self.state[cursor_key] = max([m["seq"] for m in msgs], default=0)
             self.save()
             return 0
+        if cursor and not msgs:
+            # Possible room reset (busd DB recreated, seq restarted at 1):
+            # probe the head; if head < cursor the cursor is unrecoverable.
+            probe = parse_bus_history(self.bus_run("history", "--room", room))
+            head = max([m["seq"] for m in probe], default=0)
+            if head and head < cursor:
+                log(f"bus room {room} reset detected (head {head} < cursor {cursor}); resync")
+                self.state[cursor_key] = head
+                self.save()
+                return 0
         sent = 0
         for msg in msgs:
             if msg["seq"] <= cursor:
