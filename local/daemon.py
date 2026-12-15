@@ -33,11 +33,13 @@ try:
     import claims as clm
     import tasks as tsk
     import secretscan as secs
+    import telegram_mirror as tgm
 except ImportError:  # package import (local.daemon)
     from . import identities as idm
     from . import claims as clm
     from . import tasks as tsk
     from . import secretscan as secs
+    from . import telegram_mirror as tgm
 
 ROOT_DEFAULT = r"C:\Users\totot\Documents\antigravity_projects"
 LEASE_SECS = 120
@@ -288,6 +290,34 @@ class Daemon:
         self.oc = opencode
         self.conversations = ConversationMap(config["state_dir"])
         self._event_cursor = 0  # incremental events poll; survives across jobs in-process
+        self._mirror = None
+
+    def _mirror_queue(self, etype, job_id, title="", text=""):
+        """One-way Telegram mirror emit (flag-gated, default off).
+
+        Never breaks the daemon: any mirror failure is swallowed. Live send
+        requires config telegram_mirror_enabled=true plus token file +
+        chat id; sender token is read only inside the send factory.
+        """
+        if not self.cfg.get("telegram_mirror_enabled"):
+            return False
+        try:
+            if self._mirror is None:
+                home = self.cfg.get("telegram_home") or os.path.join(
+                    os.path.expanduser("~"), ".agent-bus")
+                send_fn = self.cfg.get("telegram_send_fn") or \
+                    tgm.telegram_send_factory(os.path.join(home, "telegram.token"))
+                self._mirror = tgm.TelegramMirror(
+                    self.cfg["state_dir"], send_fn=send_fn,
+                    chat_id=tgm.load_chat_id(home), enabled=True)
+            queued = self._mirror.queue({
+                "type": etype, "event_id": f"{job_id}:{etype}",
+                "job_id": job_id, "title": title, "text": text})
+            if queued:
+                self._mirror.flush()
+            return queued
+        except Exception:
+            return False
 
     def resolve_target(self, job):
         root = self.cfg.get("root", ROOT_DEFAULT)
@@ -383,10 +413,14 @@ class Daemon:
             busy = general_sid in active and active[general_sid].get("type") == "running"
         except Exception:
             busy = False
+        # Cap payload: most-recent 50 conversations (relay keeps full
+        # registry; heartbeat response size should not grow unbounded).
+        recent = sorted(self.conversations.data.items(),
+                        key=lambda kv: kv[1].get("last_used_at", 0), reverse=True)[:50]
         known = [{"conversation_id": cid, "session_id": e.get("session_id"),
                   "folder": e.get("folder_rel", "."), "title": e.get("title"),
                   "last_used": e.get("last_used_at")}
-                 for cid, e in sorted(self.conversations.data.items())]
+                 for cid, e in sorted(recent)]
         # General chat registers as a known conversation so results authored
         # local:opencode:<general_conversation_id> are accepted by the relay.
         gen_cid = self.cfg.get("general_conversation_id")
@@ -490,6 +524,7 @@ class Daemon:
                 reason = ("destructive" if job.get("destructive") else "approval_required")
                 store.block_approval(job_id, reason)
                 err = f"blocked-approval: {reason} for {job_id}; owner approval required"
+                self._mirror_queue("blocked", job_id, title=job.get("title") or job_id, text=err)
                 self.relay.release(job_id, err)
                 return {"job_id": job_id, "status": "released", "exact_error": err}
         if jtype in WRITE_TYPES:
@@ -560,6 +595,9 @@ class Daemon:
             envelope["status"] = "released"
             return envelope
         self.relay.post_result(job_id, envelope)
+        self._mirror_queue("done" if envelope.get("status") == "done" else "error",
+                            job_id, title=job.get("title") or job_id,
+                            text=str(envelope.get("final_text") or "")[:300])
         return envelope
 
     def resume_orphans(self):

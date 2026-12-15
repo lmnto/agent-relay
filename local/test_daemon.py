@@ -445,6 +445,29 @@ class DaemonTests(unittest.TestCase):
         self.assertIn("release", kinds)
         self.assertEqual(oc.admits, [])  # never admitted under a foreign claim
 
+    def test_telegram_mirror_wiring_flag_gated(self):
+        sent = []
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.cfg["telegram_send_fn"] = lambda chat, text: sent.append(text) or 99
+        job = {"job_id": "mir1", "conversation_id": "cmir", "session_mode": "current",
+               "folder": ".", "timeout_s": 5}
+        d.process_one(job)  # disabled by default: no send
+        self.assertEqual(sent, [])
+        d.cfg["telegram_mirror_enabled"] = True
+        d.process_one(dict(job, job_id="mir2"))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("[done]", sent[0])
+
+    def test_heartbeat_known_conversations_capped(self):
+        oc = FakeOpenCode()
+        d = make_daemon(self.tmp, oc=oc)
+        for i in range(60):
+            d.conversations.put(f"c{i}", f"ses_{i}", ".")
+        payload = d.heartbeat_payload()
+        self.assertLessEqual(len(payload["known_conversations"]), 50)
+
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
         self.assertEqual(reg, {"code": "123456",
