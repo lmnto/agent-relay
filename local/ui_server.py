@@ -208,7 +208,9 @@ def health_summary(cfg, now=None):
     try:
         st = relay_try(cfg, "/relay/status")
     except Exception as e:
-        return {"error": str(e)[:160], "version": None, "egress": None}
+        err = {"error": str(e)[:160], "version": None, "egress": None}
+        _HEALTH_CACHE.update(ts=now, data=err)  # cache failures too (dead relay)
+        return err
     daemon = st.get("daemon") or {}
     jobs = st.get("jobs") or {}
     egress = st.get("egress") or {}

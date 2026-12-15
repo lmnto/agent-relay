@@ -804,6 +804,7 @@ class Daemon:
         done = 0
         releases = {}  # job_id -> consecutive release count this run
         last_hb = 0.0
+        claim_failures = 0
         while max_jobs is None or done < max_jobs:
             # Adaptive heartbeat: claim long-poll already spaces iterations
             # ~25s idle; skip a redundant heartbeat if one is <20s old.
@@ -815,10 +816,13 @@ class Daemon:
                 last_hb = time.time()
             try:
                 job = self.relay.claim_next(25)
+                claim_failures = 0
             except Exception:
-                # Transient network failure (reset/timeout): a dropped long
-                # poll must not kill the daemon. Wait briefly and retry.
-                time.sleep(5)
+                # Transport failure (dead mailbox, reset, timeout): back off
+                # exponentially 5s..60s cap instead of hammering every 5s.
+                claim_failures += 1
+                delay = min(5 * (2 ** (claim_failures - 1)), 60)
+                time.sleep(delay)
                 continue
             if not job:
                 continue
