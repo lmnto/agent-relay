@@ -842,6 +842,16 @@ def load_config(path):
         cfg = json.load(f)
     cfg.setdefault("root", ROOT_DEFAULT)
     cfg.setdefault("state_dir", os.path.join(os.path.expanduser("~"), ".agent-relay"))
+    # Worker mailbox migration: relay_base_url is just the mailbox URL.
+    # worker_base_url is an accepted alias; RELAY_BASE_URL env wins over
+    # both (no code change needed when the Worker URL is issued).
+    # Reload behaviour: config is read once at process start; restart the
+    # daemon to pick up a new mailbox URL.
+    if not cfg.get("relay_base_url") and cfg.get("worker_base_url"):
+        cfg["relay_base_url"] = cfg["worker_base_url"]
+    env_url = os.environ.get("RELAY_BASE_URL")
+    if env_url:
+        cfg["relay_base_url"] = env_url
     return cfg
 
 
