@@ -468,6 +468,31 @@ class DaemonTests(unittest.TestCase):
         payload = d.heartbeat_payload()
         self.assertLessEqual(len(payload["known_conversations"]), 50)
 
+    def test_pair_if_code_clears_on_success_keeps_on_failure(self):
+        import json as _json
+        path = os.path.join(self.tmp, "cfg.json")
+        cfg = {"pairing_code": "CODE1", "machine": "M"}
+
+        class OkRelay:
+            def register_pairing(self, code, machine=""):
+                self.seen = (code, machine)
+                return {"paired": True}
+
+        with open(path, "w") as f:
+            _json.dump(cfg, f)
+        self.assertTrue(dm.pair_if_code(cfg, OkRelay(), path))
+        self.assertEqual(cfg["pairing_code"], "")
+        self.assertEqual(_json.load(open(path))["pairing_code"], "")
+
+        class BadRelay:
+            def register_pairing(self, code, machine=""):
+                raise RuntimeError("403")
+
+        cfg2 = {"pairing_code": "CODE2"}
+        self.assertFalse(dm.pair_if_code(cfg2, BadRelay(), path))
+        self.assertEqual(cfg2["pairing_code"], "CODE2")  # kept for retry
+        self.assertFalse(dm.pair_if_code({}, OkRelay(), path))  # no code: no-op
+
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
         self.assertEqual(reg, {"code": "123456",

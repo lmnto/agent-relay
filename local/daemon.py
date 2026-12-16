@@ -903,6 +903,36 @@ def load_config(path):
     return cfg
 
 
+def pair_if_code(cfg, relay, config_path=None):
+    """Pair once if config carries a one-time pairing_code.
+
+    On success the code is cleared from the config file immediately (single
+    use). On any failure the daemon keeps running (claim backoff retries)
+    and the code stays for the next restart. Returns True if paired now.
+    """
+    code = cfg.get("pairing_code")
+    if not code:
+        return False
+    import socket, sys
+    try:
+        relay.register_pairing(code, cfg.get("machine") or socket.gethostname())
+    except Exception as e:
+        print(f"daemon: pairing failed ({type(e).__name__}); will retry on restart",
+              file=sys.stderr)
+        return False
+    cfg["pairing_code"] = ""
+    if config_path and os.path.exists(config_path):
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                on_disk = json.load(f)
+            on_disk["pairing_code"] = ""
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(on_disk, f, indent=1)
+        except Exception:
+            pass
+    return True
+
+
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
@@ -918,8 +948,5 @@ if __name__ == "__main__":
         raise SystemExit(0)
     token = ensure_token(cfg["state_dir"])
     relay = RelayClient(cfg["relay_base_url"], token)
-    if cfg.get("pairing_code"):
-        import socket
-        relay.register_pairing(cfg["pairing_code"],
-                               cfg.get("machine") or socket.gethostname())
+    pair_if_code(cfg, relay, a.config)
     Daemon(cfg, relay, OpenCodeClient()).run()
