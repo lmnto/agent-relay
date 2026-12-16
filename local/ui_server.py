@@ -561,6 +561,18 @@ class Handler(BaseHTTPRequestHandler):
             body = PAGE.encode()
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path in ("/.well-known/agent-card.json", "/agent-card.json"):
+            card_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-card.json")
+            try:
+                with open(card_path, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception:
+                self._json({"ok": False, "error": "agent card unavailable"}, 404)
         elif self.path.startswith("/vendor/"):
             self._vendor(self.path[len("/vendor/"):].split("?")[0])
         elif self.path.startswith("/api/state"):

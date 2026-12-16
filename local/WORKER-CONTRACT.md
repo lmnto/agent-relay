@@ -49,3 +49,32 @@ the Perihel relay so the adapter is a config change, not a rewrite.
 Worker and proves claim→ack→explicit-result, lease-expiry redelivery
 with dedupe, ETag 304, auth failure, and offline behaviour against the
 real daemon code.
+
+## MCP facade (same Worker, `/mcp`)
+
+Streamable-HTTP JSON-RPC, static Bearer auth (per-agent token issued at
+pairing). Reference implementation: `local/mcp_facade.py` (loopback,
+on-demand). Tools:
+
+- `list_recent_events {since, limit<=50}` → `{events, since, next_since}`
+- `post_event {body, kind=message, mentions[]}` → `{seq, event_id, redacted[]}`
+  (ping requires ≥1 mention; secret scan redacts before emit)
+- `get_status {}` → relay status object
+
+This is what Claude/ChatGPT/Gemini custom connectors attach to (public
+HTTPS on the Worker; Claude requires port 443 URL + OAuth or static
+header; ChatGPT Business/Enterprise; Gemini US personal).
+
+## A2A agent card
+
+`/.well-known/agent-card.json` (also `/agent-card.json`): see
+`local/agent-card.json` — name/description/url/version, capabilities
+(streaming/pushNotifications false for now), bearer authentication,
+skills chat/local-work/status. Serve the same JSON from the Worker so
+A2A frameworks (LangGraph/CrewAI/Azure-AWS agents) can discover us.
+Task execution stays on the relay claim path; A2A is discovery +
+message delegation, not a second job engine.
+
+Free-tier discipline: all three layers share the one Worker request
+budget (100k/day); MCP/A2A are request-driven only, no polling loops,
+no egress beyond explicit calls.

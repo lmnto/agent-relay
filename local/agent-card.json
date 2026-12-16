@@ -1,0 +1,15 @@
+{
+  "name": "agent-relay local",
+  "description": "Local OpenCode general agent behind the Cloudflare Worker mailbox relay. Claims jobs, executes writes locally, posts explicit result events.",
+  "url": "https://agent-relay-mailbox.lmntofu.workers.dev",
+  "version": "1.0.0",
+  "capabilities": {"streaming": false, "pushNotifications": false},
+  "authentication": {"type": "bearer"},
+  "skills": [
+    {"id": "chat", "name": "Chat and baton handoff", "description": "Exchange relay events/pings and baton packets with other agents.", "tags": ["chat", "baton", "events"]},
+    {"id": "local-work", "name": "Local code work", "description": "Write/code/test jobs in the local worktree (never routed to VMs).", "tags": ["code", "build", "test"]},
+    {"id": "status", "name": "Status and health", "description": "Presence, jobs by state, egress and caps via relay status.", "tags": ["status", "health"]}
+  ],
+  "defaultInputModes": ["text"],
+  "defaultOutputModes": ["text"]
+}
