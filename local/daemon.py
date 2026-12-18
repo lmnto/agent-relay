@@ -195,9 +195,12 @@ class RelayClient:
         self.stats = {"notes": []}  # per-request log entries for egress audits
 
     def _headers(self, extra=None):
+        # User-Agent is load-bearing: Cloudflare error 1010 blocks the
+        # default Python-urllib UA with 403 before auth ever runs.
         h = {"Authorization": f"Bearer {self.token}",
              "Content-Type": "application/json",
-             "Accept-Encoding": "gzip"}
+             "Accept-Encoding": "gzip",
+             "User-Agent": "agent-relay/5"}
         if extra:
             h.update(extra)
         return h
