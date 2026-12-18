@@ -71,6 +71,17 @@ export class RelayMailbox {
         return Response.redirect(url.toString(), 308);
       }
       if (path === "/" || path === "/relay/health") return json({ ok: true, service: "agent-relay", version: 5, transport: "cloudflare-worker-do" });
+      // Browser trigger: a public URL Muse can type, which sends the
+      // browser on Man To's PC to the localhost room. Direct loopback
+      // navigation is refused in the Muse browser window, a redirect
+      // from a typed public URL is the workaround. No auth, no data,
+      // redirect only, localhost stays loopback only.
+      if (path === "/local" || path === "/trigger" || path === "/trigger/local") {
+        return Response.redirect("http://127.0.0.1:47121/", 302);
+      }
+      if (path === "/local/bus" || path === "/trigger/bus") {
+        return Response.redirect("http://127.0.0.1:47115/", 302);
+      }
 
       let body = {};
       if (request.method === "POST") {
