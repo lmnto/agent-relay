@@ -99,6 +99,10 @@ export class RelayMailbox {
         const code = crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase();
         box.makePairingCode(await sha256(code), body.agent_id || "local:opencode:general");
         out = { code, note: "single use, 30 min, give to daemon owner only" };
+      } else if (path === "/relay/admin/pair-hash" && request.method === "POST") {
+        adminOnly();
+        out = box.pairHash(body.agent_id || "local:opencode:general",
+                           body.token_hash, body.machine);
       } else if (path === "/relay/admin/import" && request.method === "POST") {
         adminOnly(); out = box.importState(body);
       } else if (path === "/relay/jobs" && request.method === "POST") {
