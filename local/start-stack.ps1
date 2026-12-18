@@ -43,7 +43,11 @@ if (-not (Test-Running "bus_relay_bridge.py")) {
   Write-Host "bridge started"
 }
 $shim = "$env:USERPROFILE\.agent-bus\stream-inject.cmd"
-$bridgePy = Join-Path (Split-Path $wt -Parent) "doing-projects\agent-bus-wt\opencode-bus-bridge\tools\opencode-bus-bridge.py"
+$roots = Split-Path (Split-Path $wt -Parent) -Parent
+$bridgePy = Join-Path $roots "doing-projects\agent-bus-wt\opencode-bus-bridge\tools\opencode-bus-bridge.py"
+if (-not (Test-Path $bridgePy)) {
+  $bridgePy = Join-Path $env:USERPROFILE "Documents\antigravity_projects\doing-projects\agent-bus-wt\opencode-bus-bridge\tools\opencode-bus-bridge.py"
+}
 if (Test-Path $bridgePy) {
   $cfgSid = (Get-Content "$wt\local\config.json" -Raw | ConvertFrom-Json).current_session_id
   "@echo off`r`n$py `"$bridgePy`" --session-id $cfgSid" | Out-File -Encoding ascii $shim
