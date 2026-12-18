@@ -103,6 +103,17 @@ export class Mailbox {
     this.s.daemonTokens[rec.agent_id] = { hash: tokenHash, machine: machine ?? null, paired_at: iso(this.now()) };
     return { ok: true, agent_id: rec.agent_id };
   }
+  pairHash(agentId, tokenHash, machine) {
+    // Admin registers the SHA-256 hash of a token the daemon already
+    // holds locally. The token itself never travels, and the hash
+    // cannot be used as a bearer token because auth hashes it again.
+    if (!/^(local|muse:vm):[a-z0-9:_-]+$/.test(agentId || ""))
+      err(400, "agent_id not allowed");
+    if (!/^[0-9a-f]{64}$/.test(tokenHash || ""))
+      err(400, "token_hash must be sha256 hex");
+    this.s.daemonTokens[agentId] = { hash: tokenHash, machine: machine ?? null, paired_at: iso(this.now()) };
+    return { ok: true, agent_id: agentId, paired: true };
+  }
   authDaemon(tokenHash) {
     for (const [agentId, rec] of Object.entries(this.s.daemonTokens))
       if (rec.hash === tokenHash) return agentId;
