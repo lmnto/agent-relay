@@ -109,3 +109,12 @@ test("import once, token hashes migrate, no re-pair", () => {
   assert.equal(b.authDaemon("oldhash"), "local:opencode:general");
   assert.throws(() => b.importState({}), /not empty/);
 });
+
+test("admin pair by token hash, token never travels", () => {
+  const b = box();
+  const hash = "a".repeat(64);
+  assert.equal(b.pairHash("local:opencode:general", hash, "Toto").paired, true);
+  assert.equal(b.authDaemon(hash), "local:opencode:general");
+  assert.throws(() => b.pairHash("human:manto", hash), /not allowed/);
+  assert.throws(() => b.pairHash("local:opencode:general", "short"), /sha256/);
+});
