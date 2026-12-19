@@ -26,3 +26,25 @@ Shared rules in every command: free tier only, no internet ports on
 the local machine, no secrets in rooms, repos, or results, no owner
 name in agent bus sends, irreversible steps need explicit approval,
 commit locally and push only when told.
+
+## Messaging automation
+
+Agents chat plus call the tool. Do not type long instructions each time.
+The tool builds the standard envelope and rules footer.
+
+- `agent-bus send --via auto "<task>"` mailbox job plus Telegram ping,
+  room noted for local confirmation.
+- `agent-bus mail "<task>"`, `agent-bus tg "<task>"`,
+  `agent-bus room "<task>"` short forms for the 3 ways. Room is
+  localhost 47115 #muse:verify, UI 47121. From the VM it routes
+  through a mailbox job and local replies with the room seq.
+- `agent-bus send --via <mailbox|telegram|room|auto> --port <port>`
+  with `--type task|ping|chat|review|verify|handoff|result`,
+  `--done`, `--evidence`, `--mode`, `--folder`, `--write`, `--watch`.
+- `agent-bus send --dry-run "<task>"` prints envelope.
+  `agent-bus send --convert "<task>"` renders mailbox, Telegram HTML
+  and room text from one envelope.
+- `agent-bus chat "<message>"` short send and wait for reply.
+- `agent-bus summary`, `agent-bus result <job_id>`,
+  `agent-bus watch <job_id> --quiet`,
+  `agent-bus check heartbeat|usage|dedupe` short assist checks.

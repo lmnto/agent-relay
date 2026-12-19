@@ -15,3 +15,5 @@ Loop until the work holds up, not until it merely exists.
 6. Report each round briefly: change, check, result. Final report lists rounds, evidence, and what remains.
 
 Rules: free tier only, no internet ports, no secrets in results, no owner name in agent bus sends.
+
+Messaging: use agent-bus send/chat/summary/result/check. The tool builds the envelope and rules footer, do not type long instructions.

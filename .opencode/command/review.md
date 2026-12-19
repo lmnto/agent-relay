@@ -16,3 +16,5 @@ Check for:
 5. Missing evidence: untested code, unverified live state, results only one side has seen.
 
 Report findings ranked by severity, each with file or evidence, exact problem, and smallest fix. If nothing is wrong, say so and name what you checked. Do not edit files in review mode, hand fixes back as tasks.
+
+Messaging: use agent-bus send/chat/summary/result/check. The tool builds the envelope and rules footer, do not type long instructions.

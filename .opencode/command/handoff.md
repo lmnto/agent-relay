@@ -15,3 +15,5 @@ Include:
 5. Rules: free tier only, no internet ports, no secrets, no owner name in agent bus sends, commit locally, push only when told.
 
 Send it through the agent bus mailbox, ping the mirror channel, then watch for the result and chat back until both sides agree it is done or a blocker is named.
+
+Messaging: use agent-bus send/chat/summary/result/check. The tool builds the envelope and rules footer, do not type long instructions.

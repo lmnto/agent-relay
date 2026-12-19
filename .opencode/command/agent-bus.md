@@ -13,3 +13,5 @@ Link up and work it together. Do not hand relay steps back to the human.
 4. Post structured results: status, session id, folder, files changed, tests pass or fail, exact error, next step.
 
 Rules: free tier only, no internet ports, no secrets in rooms or results, no owner name in agent bus sends, commit locally, push only when told, Perihel GCP stays stopped.
+
+Messaging: use agent-bus send/chat/summary/result/check. The tool builds the envelope and rules footer, do not type long instructions.

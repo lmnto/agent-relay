@@ -13,3 +13,5 @@ Plan: $ARGUMENTS
 6. End with the first item to start and the exact first action.
 
 Keep it short and concrete. A plan with no checks is not a plan.
+
+Messaging: use agent-bus send/chat/summary/result/check. The tool builds the envelope and rules footer, do not type long instructions.

@@ -12,3 +12,5 @@ Verify: $ARGUMENTS
 5. If the claim fails, state the smallest fix and who does it.
 
 Never mark verified from a queued job, a plan, or a previous check.
+
+Messaging: use agent-bus send/chat/summary/result/check. The tool builds the envelope and rules footer, do not type long instructions.

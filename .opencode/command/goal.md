@@ -13,6 +13,8 @@ Work this goal until it is really done. Do not stop at a plan, a draft, or a fir
 4. When the other agent is needed, use the agent bus. Send a mailbox job with the exact task, the done criteria, and the evidence needed back. Chat back and forth until both sides agree the item is done or a real blocker is named with exact error text.
 5. Review your own work before calling it done. Run /review logic on the change, fix what it finds, then verify again.
 6. Stop only when every done criterion has evidence, or when a blocker needs a human decision. Name that decision in one sentence. Never claim done from intention, a queued job, or an admitted job alone.
-7. Final report: goal, checklist with evidence per item, files changed, tests run with pass or fail, exact errors, next step.
+7. Final report: goal, checklist with evidence per item, files changed, tests run with pass or fail, exact blockers, next step.
 
 Rules: free tier only, no internet ports on the local machine, no secrets in rooms, repos, or results, no owner name in agent bus sends, irreversible steps need explicit approval, commit locally and push only when told.
+
+Messaging: use agent-bus send/chat/summary/result/check. The tool builds the envelope and rules footer, do not type long instructions.
