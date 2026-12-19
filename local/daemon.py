@@ -539,7 +539,7 @@ class Daemon:
                 "final_text": (
                     f"ping ok: daemon alive, heartbeat_ok={hb_ok}, "
                     f"session={self.cfg.get('current_session_id', '')}, "
-                    f"relay={self.relay.base}, ts={int(time.time())}"),
+                    f"relay={getattr(self.relay, 'base', '')}, ts={int(time.time())}"),
                 "files_changed": [], "tests_run": [],
                 "artifact_links": [], "exact_error": None,
                 "next_step": "ping answered by daemon, no session turn spent",
