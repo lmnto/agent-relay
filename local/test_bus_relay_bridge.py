@@ -28,6 +28,13 @@ class FakeBus:
 
     def __call__(self, *args):
         if args[0] == "history":
+            if "--since" in args:  # honor incremental cursor like real busd
+                since = int(args[args.index("--since") + 1])
+                lines = [ln for ln in self.history_text.splitlines()
+                         if ln.startswith(f"[{since + 1}]") or
+                         (ln[:1] == "[" and ln.split("]")[0][1:].isdigit()
+                          and int(ln.split("]")[0][1:]) > since)]
+                return "\n".join(lines)
             return self.history_text
         if args[0] == "send":
             self.sends.append(args)
@@ -180,6 +187,19 @@ class BridgeTests(unittest.TestCase):
         state["fail"] = False
         self.assertEqual(b._poll_bus_room("#project:agent-bus", "bus_seq_project", "ping"), 1)
         self.assertEqual(relay.posts[0][2]["mentions"], ["muse:cloud"])
+
+    def test_room_reset_resyncs_cursor(self):
+        # busd DB recreated: seq restarts at 1 while our cursor is far ahead.
+        # Incremental poll returns nothing; probe head resets cursor.
+        hist = ("[5] chat human@telegram (#muse:verify): after reset\n"
+                "[6] chat human@telegram (#muse:verify): second\n")
+        relay = FakeRelay([])
+        bus = FakeBus(hist)
+        b = make_bridge(self.tmp, relay, bus)
+        b.state["bus_seq"] = 999
+        b.state["bus_seq_project"] = 999
+        n = b.poll_bus_to_relay()
+        self.assertEqual(b.state["bus_seq"], 6)  # resynced to new head
 
     def test_cursor_persists(self):
         relay = FakeRelay([{"seq": 5, "author_id": "muse:cloud", "kind": "ping", "body": "x"}])

@@ -25,6 +25,8 @@ import tasks as tsk
 from bus_relay_bridge import parse_bus_history
 
 LOCAL_EVENTS = []  # in-memory pings when bus unavailable
+import time as _time_mod
+_STARTED_AT = _time_mod.time()
 
 _RELAY_CLIENT = None
 _EVENT_CURSOR = 0
@@ -53,7 +55,7 @@ def fetch_events_incremental(cfg):
     global _EVENT_CURSOR, _EVENT_CACHE
     evs = []
     try:
-        for _ in range(4):  # cold-start catch-up pages; steady-state is 1 page
+        for _ in range(20):  # cold-start catch-up to head; steady-state is 1 page
             page = relay_client(cfg).list_events(since=_EVENT_CURSOR, limit=50) or []
             evs.extend(page)
             if len(page) < 50:
@@ -82,7 +84,8 @@ def bus_history(cfg):
     if not os.path.exists(bus):
         return []
     try:
-        out = subprocess.run([bus, "history", "--room", "#muse:verify"],
+        out = subprocess.run([bus, "history", "--room", "#muse:verify",
+                              "--since", "0", "--limit", "200"],
                              capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=8).stdout
     except Exception:
@@ -208,7 +211,9 @@ def health_summary(cfg, now=None):
     try:
         st = relay_try(cfg, "/relay/status")
     except Exception as e:
-        return {"error": str(e)[:160], "version": None, "egress": None}
+        err = {"error": str(e)[:160], "version": None, "egress": None}
+        _HEALTH_CACHE.update(ts=now, data=err)  # cache failures too (dead relay)
+        return err
     daemon = st.get("daemon") or {}
     jobs = st.get("jobs") or {}
     egress = st.get("egress") or {}
@@ -263,7 +268,8 @@ def capability_cards(cfg):
 
 
 def tasks_summary(cfg):
-    store = tsk.TaskStore(cfg["state_dir"]).data
+    task_store = tsk.TaskStore(cfg["state_dir"])
+    store = task_store.data
     subs = store.get("subtasks", {})
     tree = []
     for s in subs.values():
@@ -272,6 +278,7 @@ def tasks_summary(cfg):
                      "job_id": s.get("job_id")})
     return {"subtasks": tree, "approvals": list(store.get("approvals", {}).values()),
             "assignments": store.get("assignments", [])[-10:],
+            "todos": task_store.list_todos(),
             "bid_notices": store.get("bid_notices", [])[-10:]}
 
 
@@ -327,8 +334,11 @@ label{font-size:13px;color:var(--mut);align-self:center}
 </style></head><body>
 <div class="wrap">
 <aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Conversations</h2><div id="tree"></div>
-<h2>Identities</h2><div id="idents"></div><h2>Health</h2><div id="health"></div><h2>Tasks</h2><div id="tasks"></div></aside>
-<main><h1 id="ptitle">agent-bus</h1><div id="thread"></div>
+<h2>Identities</h2><div id="idents"></div><h2>Health</h2><div id="health"></div><h2>Tasks</h2><div id="tasks"></div><h2>Schedule</h2><div id="todos"></div>
+<form id="todoform"><input id="todotext" type="text" placeholder="Todo" aria-label="Todo text" style="width:100%">
+<input id="tododue" type="datetime-local" aria-label="Due">
+<button type="submit">Add</button></form></aside>
+<main><h1 id="ptitle">agent-bus</h1><div id="relaybanner" class="card" style="display:none;border-color:var(--ink)"></div><div id="thread"></div>
 <form id="compose"><label for="picker">From</label>
 <select id="picker"><option value="human:manto" selected>Man To</option>
 <option value="computer:manto">Man To, this computer</option></select>
@@ -431,6 +441,9 @@ async function refresh(){
     var caps=hh.caps||{};
     if(caps.max_event_body) hline("caps event "+caps.max_event_body+" final "+(caps.max_final_text||"?"));
   }
+  var banner=document.getElementById("relaybanner");
+  if(hh.error){ banner.textContent="Relay unreachable — showing local bus fallback. Daemon keeps retrying; work continues locally."; banner.style.display="block"; }
+  else { banner.style.display="none"; }
   var tasksEl=document.getElementById("tasks"); tasksEl.textContent="";
   var tk=st.tasks||{subtasks:[],approvals:[]};
   (tk.subtasks||[]).forEach(function(s){
@@ -440,12 +453,24 @@ async function refresh(){
   (tk.approvals||[]).forEach(function(a){
     var d=el("div","conv"); d.appendChild(el("b",null,a.job_id));
     d.appendChild(el("div","meta",a.state+" "+(a.decided_by||""))); tasksEl.appendChild(d); });
+  var todosEl=document.getElementById("todos"); todosEl.textContent="";
+  (tk.todos||[]).forEach(function(t){
+    var d=el("div","conv");
+    var cb=document.createElement("input"); cb.type="checkbox"; cb.checked=!!t.done;
+    cb.addEventListener("change",function(){
+      fetch("/api/todo",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({action:"toggle",id:t.id,done:cb.checked,
+          author_id:document.getElementById("picker").value})}).then(function(){pollNow();}); });
+    d.appendChild(cb); d.appendChild(el("b",null,t.text));
+    var meta=(t.due_at?"due "+new Date(t.due_at*1000).toLocaleString():"")+(t.overdue?" OVERDUE":"");
+    if(meta) d.appendChild(el("div","meta",meta));
+    todosEl.appendChild(d); });
   var th=document.getElementById("thread"); th.textContent="";
   var byId={}; st.identities.forEach(function(x){byId[x.agent_id]=x;});
   st.events.slice(-60).forEach(function(ev){ var card=el("div","card");
     var it=byId[ev.author_id]; var av=el("span","avatar",it?it.symbol:"?"); av.style.background=it&&it.color?it.color:"var(--mut)";
     var who=el("span","who"); who.appendChild(av);
-    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id+(it&&it.presence?" "+it.presence:""))); card.appendChild(who);
+    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id+(it&&it.presence?" "+it.presence:"")+(ev.kind?" · "+ev.kind:""))); card.appendChild(who);
     var txt=ev.body||ev.final_text||"";
     var baton=null;
     try{var p=JSON.parse(txt); if(p&&p.kind==="baton") baton=p; else if(p&&p.final_text) txt=p.final_text;}catch(e){}
@@ -470,6 +495,15 @@ document.getElementById("compose").addEventListener("submit", async function(e){
             text:document.getElementById("text").value};
   var r=await (await fetch("/api/ping",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
   document.getElementById("pingresult").textContent=r.ok?r.delivered_via||"sent":(r.error||"failed"); pollNow(); });
+document.getElementById("todoform").addEventListener("submit", async function(e){ e.preventDefault();
+  var txt=document.getElementById("todotext").value.trim(); if(!txt) return;
+  var dueRaw=document.getElementById("tododue").value;
+  var due=dueRaw?new Date(dueRaw).getTime()/1000:null;
+  await fetch("/api/todo",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({action:"add",text:txt,due_at:due,
+      author_id:document.getElementById("picker").value})});
+  document.getElementById("todotext").value=""; document.getElementById("tododue").value="";
+  pollNow(); });
 var pollTimer=null, idleTier=0, lastSig="";
 var TIERS=[3000,10000,30000,60000];
 function schedule(){ clearTimeout(pollTimer);
@@ -527,6 +561,18 @@ class Handler(BaseHTTPRequestHandler):
             body = PAGE.encode()
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif self.path in ("/.well-known/agent-card.json", "/agent-card.json"):
+            card_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-card.json")
+            try:
+                with open(card_path, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception:
+                self._json({"ok": False, "error": "agent card unavailable"}, 404)
         elif self.path.startswith("/vendor/"):
             self._vendor(self.path[len("/vendor/"):].split("?")[0])
         elif self.path.startswith("/api/state"):
@@ -535,6 +581,11 @@ class Handler(BaseHTTPRequestHandler):
                         "identities": identities_view(self.cfg),
                         "health": health_summary(self.cfg),
                         "tasks": tasks_summary(self.cfg)})
+        elif self.path.startswith("/api/ping-local"):
+            import time as _t
+            self._json({"ok": True, "service": "project-view",
+                        "uptime_s": round(_t.time() - _STARTED_AT, 1),
+                        "time": int(_t.time())})
         elif self.path.startswith("/api/capabilities"):
             self._json({"capabilities": capability_cards(self.cfg)})
         elif self.path.startswith("/api/tasks"):
@@ -556,6 +607,30 @@ class Handler(BaseHTTPRequestHandler):
         if author not in ("human:manto", "computer:manto", "phone:manto"):
             return self._json({"ok": False, "error": f"channel cannot stamp author {author!r}"}, 403)
         store = tsk.TaskStore(self.cfg["state_dir"])
+        if self.path == "/api/todo":
+            action = str(req.get("action") or "add")
+            if action == "toggle":
+                try:
+                    rec = store.set_todo_done(str(req.get("id") or ""),
+                                               bool(req.get("done", True)))
+                except KeyError:
+                    return self._json({"ok": False, "error": "unknown todo id"}, 400)
+                return self._json({"ok": True, "record": rec})
+            if action == "delete":
+                return self._json({"ok": True,
+                                   "deleted": store.delete_todo(str(req.get("id") or ""))})
+            due = req.get("due_at")
+            if isinstance(due, str) and due:
+                try:
+                    from datetime import datetime
+                    due = datetime.fromisoformat(due).timestamp()
+                except Exception:
+                    return self._json({"ok": False, "error": "bad due_at"}, 400)
+            try:
+                rec = store.add_todo(req.get("text") or "", due_at=due, author=author)
+            except ValueError as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            return self._json({"ok": True, "record": rec})
         if self.path == "/api/assign":
             assignee = str(req.get("assignee") or "local:opencode:general")[:200]
             text = str(req.get("text") or "")[:4000]
@@ -583,14 +658,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True, "record": rec, "event": ev})
 
     def do_POST(self):
-        if self.path not in ("/api/ping", "/api/assign", "/api/bid-notice", "/api/approve"):
+        if self.path not in ("/api/ping", "/api/assign", "/api/bid-notice", "/api/approve", "/api/todo"):
             return self._json({"ok": False, "error": "not found"}, 404)
         n = int(self.headers.get("Content-Length", 0))
         try:
             req = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             return self._json({"ok": False, "error": "bad json"}, 400)
-        if self.path in ("/api/assign", "/api/bid-notice", "/api/approve"):
+        if self.path in ("/api/assign", "/api/bid-notice", "/api/approve", "/api/todo"):
             return self._task_post(req)
         # Channel stamp: manual browser typing defaults human:manto; picker may
         # only choose human/human-device identities (UI offers only those).

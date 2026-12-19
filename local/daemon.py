@@ -33,11 +33,13 @@ try:
     import claims as clm
     import tasks as tsk
     import secretscan as secs
+    import telegram_mirror as tgm
 except ImportError:  # package import (local.daemon)
     from . import identities as idm
     from . import claims as clm
     from . import tasks as tsk
     from . import secretscan as secs
+    from . import telegram_mirror as tgm
 
 ROOT_DEFAULT = r"C:\Users\totot\Documents\antigravity_projects"
 LEASE_SECS = 120
@@ -193,9 +195,12 @@ class RelayClient:
         self.stats = {"notes": []}  # per-request log entries for egress audits
 
     def _headers(self, extra=None):
+        # User-Agent is load-bearing: Cloudflare error 1010 blocks the
+        # default Python-urllib UA with 403 before auth ever runs.
         h = {"Authorization": f"Bearer {self.token}",
              "Content-Type": "application/json",
-             "Accept-Encoding": "gzip"}
+             "Accept-Encoding": "gzip",
+             "User-Agent": "agent-relay/5"}
         if extra:
             h.update(extra)
         return h
@@ -212,8 +217,14 @@ class RelayClient:
             self.base + path, data=data, method=method, headers=self._headers())
         with self._open(req, timeout=timeout) as r:
             raw = self._decode(r, r.read())
-            self.stats["notes"].append((method, path.split("?")[0], r.status, len(raw)))
+            self._note(method, path.split("?")[0], r.status, len(raw))
             return json.loads(raw) if raw else {}
+
+    def _note(self, method, path, status, nbytes):
+        notes = self.stats["notes"]
+        notes.append((method, path, status, nbytes))
+        if len(notes) > 1000:  # bounded: long-running daemons must not grow RAM
+            del notes[: len(notes) - 1000]
 
     def register_pairing(self, code, machine=""):
         return self._call("POST", "/relay/pair",
@@ -261,13 +272,13 @@ class RelayClient:
         try:
             with self._open(req, timeout=15) as r:
                 raw = self._decode(r, r.read())
-                self.stats["notes"].append(("GET", "/relay/events", r.status, len(raw)))
+                self._note("GET", "/relay/events", r.status, len(raw))
                 etag = r.headers.get("ETag")
                 if etag:
                     self._events_etag, self._events_etag_path = etag, path
                 return json.loads(raw).get("events") or [] if raw else []
         except urllib.error.HTTPError as e:
-            self.stats["notes"].append(("GET", "/relay/events", e.code, 0))
+            self._note("GET", "/relay/events", e.code, 0)
             if e.code == 304:
                 return []
             if e.code == 410:
@@ -288,6 +299,34 @@ class Daemon:
         self.oc = opencode
         self.conversations = ConversationMap(config["state_dir"])
         self._event_cursor = 0  # incremental events poll; survives across jobs in-process
+        self._mirror = None
+
+    def _mirror_queue(self, etype, job_id, title="", text=""):
+        """One-way Telegram mirror emit (flag-gated, default off).
+
+        Never breaks the daemon: any mirror failure is swallowed. Live send
+        requires config telegram_mirror_enabled=true plus token file +
+        chat id; sender token is read only inside the send factory.
+        """
+        if not self.cfg.get("telegram_mirror_enabled"):
+            return False
+        try:
+            if self._mirror is None:
+                home = self.cfg.get("telegram_home") or os.path.join(
+                    os.path.expanduser("~"), ".agent-bus")
+                send_fn = self.cfg.get("telegram_send_fn") or \
+                    tgm.telegram_send_factory(os.path.join(home, "telegram.token"))
+                self._mirror = tgm.TelegramMirror(
+                    self.cfg["state_dir"], send_fn=send_fn,
+                    chat_id=tgm.load_chat_id(home), enabled=True)
+            queued = self._mirror.queue({
+                "type": etype, "event_id": f"{job_id}:{etype}",
+                "job_id": job_id, "title": title, "text": text})
+            if queued:
+                self._mirror.flush()
+            return queued
+        except Exception:
+            return False
 
     def resolve_target(self, job):
         root = self.cfg.get("root", ROOT_DEFAULT)
@@ -383,10 +422,14 @@ class Daemon:
             busy = general_sid in active and active[general_sid].get("type") == "running"
         except Exception:
             busy = False
+        # Cap payload: most-recent 50 conversations (relay keeps full
+        # registry; heartbeat response size should not grow unbounded).
+        recent = sorted(self.conversations.data.items(),
+                        key=lambda kv: kv[1].get("last_used_at", 0), reverse=True)[:50]
         known = [{"conversation_id": cid, "session_id": e.get("session_id"),
                   "folder": e.get("folder_rel", "."), "title": e.get("title"),
                   "last_used": e.get("last_used_at")}
-                 for cid, e in sorted(self.conversations.data.items())]
+                 for cid, e in sorted(recent)]
         # General chat registers as a known conversation so results authored
         # local:opencode:<general_conversation_id> are accepted by the relay.
         gen_cid = self.cfg.get("general_conversation_id")
@@ -490,6 +533,7 @@ class Daemon:
                 reason = ("destructive" if job.get("destructive") else "approval_required")
                 store.block_approval(job_id, reason)
                 err = f"blocked-approval: {reason} for {job_id}; owner approval required"
+                self._mirror_queue("blocked", job_id, title=job.get("title") or job_id, text=err)
                 self.relay.release(job_id, err)
                 return {"job_id": job_id, "status": "released", "exact_error": err}
         if jtype in WRITE_TYPES:
@@ -560,6 +604,9 @@ class Daemon:
             envelope["status"] = "released"
             return envelope
         self.relay.post_result(job_id, envelope)
+        self._mirror_queue("done" if envelope.get("status") == "done" else "error",
+                            job_id, title=job.get("title") or job_id,
+                            text=str(envelope.get("final_text") or "")[:300])
         return envelope
 
     def resume_orphans(self):
@@ -804,6 +851,7 @@ class Daemon:
         done = 0
         releases = {}  # job_id -> consecutive release count this run
         last_hb = 0.0
+        claim_failures = 0
         while max_jobs is None or done < max_jobs:
             # Adaptive heartbeat: claim long-poll already spaces iterations
             # ~25s idle; skip a redundant heartbeat if one is <20s old.
@@ -815,10 +863,13 @@ class Daemon:
                 last_hb = time.time()
             try:
                 job = self.relay.claim_next(25)
+                claim_failures = 0
             except Exception:
-                # Transient network failure (reset/timeout): a dropped long
-                # poll must not kill the daemon. Wait briefly and retry.
-                time.sleep(5)
+                # Transport failure (dead mailbox, reset, timeout): back off
+                # exponentially 5s..60s cap instead of hammering every 5s.
+                claim_failures += 1
+                delay = min(5 * (2 ** (claim_failures - 1)), 60)
+                time.sleep(delay)
                 continue
             if not job:
                 continue
@@ -842,7 +893,47 @@ def load_config(path):
         cfg = json.load(f)
     cfg.setdefault("root", ROOT_DEFAULT)
     cfg.setdefault("state_dir", os.path.join(os.path.expanduser("~"), ".agent-relay"))
+    # Worker mailbox migration: relay_base_url is just the mailbox URL.
+    # worker_base_url is an accepted alias; RELAY_BASE_URL env wins over
+    # both (no code change needed when the Worker URL is issued).
+    # Reload behaviour: config is read once at process start; restart the
+    # daemon to pick up a new mailbox URL.
+    if not cfg.get("relay_base_url") and cfg.get("worker_base_url"):
+        cfg["relay_base_url"] = cfg["worker_base_url"]
+    env_url = os.environ.get("RELAY_BASE_URL")
+    if env_url:
+        cfg["relay_base_url"] = env_url
     return cfg
+
+
+def pair_if_code(cfg, relay, config_path=None):
+    """Pair once if config carries a one-time pairing_code.
+
+    On success the code is cleared from the config file immediately (single
+    use). On any failure the daemon keeps running (claim backoff retries)
+    and the code stays for the next restart. Returns True if paired now.
+    """
+    code = cfg.get("pairing_code")
+    if not code:
+        return False
+    import socket, sys
+    try:
+        relay.register_pairing(code, cfg.get("machine") or socket.gethostname())
+    except Exception as e:
+        print(f"daemon: pairing failed ({type(e).__name__}); will retry on restart",
+              file=sys.stderr)
+        return False
+    cfg["pairing_code"] = ""
+    if config_path and os.path.exists(config_path):
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                on_disk = json.load(f)
+            on_disk["pairing_code"] = ""
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump(on_disk, f, indent=1)
+        except Exception:
+            pass
+    return True
 
 
 if __name__ == "__main__":
@@ -860,8 +951,5 @@ if __name__ == "__main__":
         raise SystemExit(0)
     token = ensure_token(cfg["state_dir"])
     relay = RelayClient(cfg["relay_base_url"], token)
-    if cfg.get("pairing_code"):
-        import socket
-        relay.register_pairing(cfg["pairing_code"],
-                               cfg.get("machine") or socket.gethostname())
+    pair_if_code(cfg, relay, a.config)
     Daemon(cfg, relay, OpenCodeClient()).run()

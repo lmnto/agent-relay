@@ -27,8 +27,10 @@ import argparse, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import daemon as dm
+    import secretscan as secs
 except ImportError:
     from . import daemon as dm
+    from . import secretscan as secs
 
 
 def load_envelope(args):
@@ -63,6 +65,11 @@ def publish(cfg, job_id, env):
     """POST the output event. Returns the relay's event response dict."""
     token = dm.ensure_token(cfg["state_dir"])
     relay = dm.RelayClient(cfg["relay_base_url"], token)
+    # Defense in depth: redact secret-shaped spans before emit (server scans too).
+    final_text, kinds = secs.redact(env.get("final_text") or "")
+    if kinds:
+        print(f"report_result: redacted {kinds} from final_text", file=sys.stderr)
+        env = dict(env, final_text=final_text)
     body = {
         "job_id": job_id,
         "project_id": env.get("project_id") or "agent-bus",

@@ -1,4 +1,4 @@
-import json, os, sys, tempfile, time, unittest
+import json, os, sys, tempfile, time, unittest, unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import daemon as dm
@@ -444,6 +444,54 @@ class DaemonTests(unittest.TestCase):
         kinds = [c[0] for c in d.relay.calls]
         self.assertIn("release", kinds)
         self.assertEqual(oc.admits, [])  # never admitted under a foreign claim
+
+    def test_telegram_mirror_wiring_flag_gated(self):
+        sent = []
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.cfg["telegram_send_fn"] = lambda chat, text: sent.append(text) or 99
+        job = {"job_id": "mir1", "conversation_id": "cmir", "session_mode": "current",
+               "folder": ".", "timeout_s": 5}
+        d.process_one(job)  # disabled by default: no send
+        self.assertEqual(sent, [])
+        d.cfg["telegram_mirror_enabled"] = True
+        d.process_one(dict(job, job_id="mir2"))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("[done]", sent[0])
+
+    def test_heartbeat_known_conversations_capped(self):
+        oc = FakeOpenCode()
+        d = make_daemon(self.tmp, oc=oc)
+        for i in range(60):
+            d.conversations.put(f"c{i}", f"ses_{i}", ".")
+        payload = d.heartbeat_payload()
+        self.assertLessEqual(len(payload["known_conversations"]), 50)
+
+    def test_pair_if_code_clears_on_success_keeps_on_failure(self):
+        import json as _json
+        path = os.path.join(self.tmp, "cfg.json")
+        cfg = {"pairing_code": "CODE1", "machine": "M"}
+
+        class OkRelay:
+            def register_pairing(self, code, machine=""):
+                self.seen = (code, machine)
+                return {"paired": True}
+
+        with open(path, "w") as f:
+            _json.dump(cfg, f)
+        self.assertTrue(dm.pair_if_code(cfg, OkRelay(), path))
+        self.assertEqual(cfg["pairing_code"], "")
+        self.assertEqual(_json.load(open(path))["pairing_code"], "")
+
+        class BadRelay:
+            def register_pairing(self, code, machine=""):
+                raise RuntimeError("403")
+
+        cfg2 = {"pairing_code": "CODE2"}
+        self.assertFalse(dm.pair_if_code(cfg2, BadRelay(), path))
+        self.assertEqual(cfg2["pairing_code"], "CODE2")  # kept for retry
+        self.assertFalse(dm.pair_if_code({}, OkRelay(), path))  # no code: no-op
 
     def test_pairing_body_matches_protocol(self):
         reg = dm.pairing_registration("sekret-token-32chars-minimum-xx", "123456", "mypc")
