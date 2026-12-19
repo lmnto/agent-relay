@@ -1,27 +1,20 @@
 #!/usr/bin/env python3
-"""agent-bus: one command activation for Muse + local OpenCode.
+"""agent-bus: Windows mirror of the Muse VM messaging automation tool.
 
-Runs on the Muse VM. Man To activates with /agent-bus in chat, or this
-tool directly. It checks the VM side, repairs it through the watchdog,
-creates the mailbox job, pings the local agent on Telegram when needed,
-and watches the job to done.
-
-Examples:
-  agent-bus status
-  agent-bus go "fix the climbing app login bug"
-  agent-bus go --reuse conv_abc123 "continue that task"
-  agent-bus go --current "quick check, general session"
-  agent-bus go --to vm "summarise this repo"
-  agent-bus ping-local
-  agent-bus vm-proof
-  agent-bus jobs
-  agent-bus job <job_id> --watch 300
-  agent-bus pair-code --agent local --show
-  agent-bus repair
+Same command surface and envelope as the cloud tool (send --via
+mailbox|telegram|room|auto, mail/tg/room/auto/chat, summary, result,
+watch, check, go, ping-local, vm-proof, jobs, job, status, repair,
+pair-code). VM-only constants are adapted to Windows equivalents:
+- admin token: %AGENT_BUS_ADMIN_TOKEN% or ~/.agent-bus/worker-admin.token,
+  else the local daemon token (job creation then returns the server's
+  exact 401 admin token required - surfaced honestly, never hidden)
+- telegram: local bot token ~/.agent-bus/telegram.token via Bot API
+- room: local bus.exe send to #muse:verify (localhost, direct)
+- repair: local/start-stack.ps1 instead of systemd watchdog
+- loopback health: project view http://127.0.0.1:47121/api/ping-local
 
 Free tier only. Pair codes and tokens never go to Telegram, repos or
-results. pair-code prints only with --show, for the person at the
-terminal who will type it into the daemon config.
+results. pair-code prints only with --show at the terminal.
 """
 import argparse
 import html
@@ -30,7 +23,6 @@ import os
 import re
 import secrets
 import subprocess
-import tempfile
 import sys
 import time
 import urllib.error
@@ -38,24 +30,33 @@ import urllib.request
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKER = os.environ.get(
     "AGENT_BUS_WORKER", "https://agent-relay-mailbox.lmntofu.workers.dev")
-LOOPBACK = "http://127.0.0.1:47120"
-ADMIN_TOKEN_FILE = os.path.join(
-    HOME, "workspace/agent-relay/worker/.secrets/admin-token")
-TELEGRAM_HELPER = os.path.join(
-    HOME, "workspace/custom-connectors/custom.telegram/bin/telegram.py")
-TELEGRAM_CHAT = "-5312549577"
-WATCHDOG = os.path.join(
-    HOME, "workspace/perihel-musevm/agent-relay/deploy/musevm/watchdog.sh")
-UNITS = ["agent-relay.service", "muse-vm-agent.service",
-         "muse-vm-worker-agent.service"]
+UI_PING = "http://127.0.0.1:47121/api/ping-local"
+ADMIN_TOKEN_FILE = os.path.join(HOME, ".agent-bus", "worker-admin.token")
+CONFIG = os.path.join(REPO, "local", "config.json")
+START_STACK = os.path.join(REPO, "local", "start-stack.ps1")
+ROOT = os.path.dirname(os.path.dirname(REPO))
+BUS_EXE = os.path.join(ROOT, "doing-projects", "agent-bus", "target",
+                       "debug", "bus.exe")
 LOCAL = "local:opencode:general"
 VM = "muse:vm:opencode"
-ROOT = r"C:\Users\totot\Documents\antigravity_projects"
 
 
-def http(method, url, body=None, token=None, timeout=15):
+def telegram_chat_id():
+    try:
+        with open(os.path.join(HOME, ".agent-bus", "telegram.json")) as f:
+            return str(json.load(f)["chat_id"])
+    except Exception:
+        return "-5312549577"
+
+
+TELEGRAM_CHAT = telegram_chat_id()
+TELEGRAM_TOKEN_FILE = os.path.join(HOME, ".agent-bus", "telegram.token")
+
+
+def http(method, url, body=None, token=None, timeout=20):
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type": "application/json",
                "User-Agent": "agent-relay/5",
@@ -73,89 +74,59 @@ def http(method, url, body=None, token=None, timeout=15):
         except urllib.error.HTTPError as e:
             raw = e.read().decode("utf-8", "replace")
             try:
-                return e.code, json.loads(raw)
+                return e.code, json.loads(raw) if raw.strip() else {}
             except ValueError:
                 return e.code, {"error": raw[:300]}
-        except Exception as e:  # noqa: BLE001 - proxy drops happen, retry
+        except Exception as e:  # noqa: BLE001 - retry transport drops
             last_error = e
             time.sleep(1 + attempt)
     return 0, {"error": f"{type(last_error).__name__}: {last_error}"}
 
 
-def http_curl(method, url, body=None, token=None, timeout=15):
-    """Worker calls through curl. Python urllib through the VM egress
-    proxy truncates large responses, curl does not. Token goes in a
-    mode 600 config file, never in process arguments."""
-    last = None
-    for attempt in range(3):
-        cfg = tempfile.NamedTemporaryFile("w", delete=False)
-        body_file = None
-        try:
-            os.chmod(cfg.name, 0o600)
-            cfg.write(f'url = "{url}"\nrequest = "{method}"\n')
-            cfg.write('header = "Content-Type: application/json"\n')
-            cfg.write('header = "User-Agent: agent-relay/5"\n')
-            if token:
-                cfg.write(f'header = "Authorization: Bearer {token}"\n')
-            if body is not None:
-                bf = tempfile.NamedTemporaryFile("w", delete=False)
-                os.chmod(bf.name, 0o600)
-                bf.write(json.dumps(body))
-                bf.close()
-                body_file = bf.name
-                cfg.write(f'data-binary = "@{body_file}"\n')
-            cfg.close()
-            out = subprocess.run(
-                ["curl", "-sS", "--max-time", str(timeout), "-K", cfg.name,
-                 "-w", "\n%{http_code}"],
-                capture_output=True, text=True)
-            text = out.stdout.rstrip("\n")
-            raw, _, code = text.rpartition("\n")
-            if code.isdigit():
-                try:
-                    return int(code), json.loads(raw) if raw.strip() else {}
-                except ValueError:
-                    return int(code), {"error": raw[:300]}
-            last = (out.stderr or out.stdout)[:300]
-        except Exception as e:  # noqa: BLE001
-            last = f"{type(e).__name__}: {e}"
-        finally:
-            for path in (cfg.name, body_file):
-                if path and os.path.exists(path):
-                    os.unlink(path)
-        time.sleep(1 + attempt)
-    return 0, {"error": str(last)}
-
-
-
-def admin_token():
-    with open(ADMIN_TOKEN_FILE, encoding="utf-8") as f:
-        return f.read().strip()
+def daemon_token():
+    env = os.environ.get("AGENT_BUS_ADMIN_TOKEN")
+    if env:
+        return env.strip()
+    if os.path.exists(ADMIN_TOKEN_FILE):
+        with open(ADMIN_TOKEN_FILE) as f:
+            return f.read().strip()
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+        with open(os.path.join(cfg["state_dir"], "token.txt")) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
 
 
 def worker(method, path, body=None):
-    return http_curl(method, WORKER + path, body, token=admin_token())
+    return http(method, WORKER + path, body, token=daemon_token())
 
 
-def unit_state(unit):
-    out = subprocess.run(["systemctl", "is-active", unit],
-                         capture_output=True, text=True)
-    return out.stdout.strip() or "unknown"
+def slug(text):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:32] or "task"
 
 
 def status():
     _, health = http("GET", WORKER + "/relay/health")
-    _, wstatus = worker("GET", "/relay/status")
-    _, loop = http("GET", LOOPBACK + "/relay/health", timeout=5)
-    units = {u: unit_state(u) for u in UNITS}
-    daemons = wstatus.get("daemons", {}) if isinstance(wstatus, dict) else {}
+    code, wstatus = worker("GET", "/relay/status")
+    if code != 200 or not isinstance(wstatus, dict):
+        wstatus = {"_status_error": code}
+    _, loop = http("GET", UI_PING, timeout=5)
+    daemons = wstatus.get("daemons") or {}
+    # Windows: heartbeat with the daemon token is the fresh proof when
+    # /relay/status is admin-only.
+    local_fresh = bool(daemons.get(LOCAL, {}).get("fresh"))
+    if not local_fresh:
+        code_h, hb = worker("POST", "/relay/daemon/heartbeat", {})
+        local_fresh = code_h == 200 and bool(hb.get("ok"))
     return {
         "worker_health": health,
         "worker_status": wstatus,
         "loopback_health": loop,
-        "units": units,
-        "local_fresh": bool(daemons.get(LOCAL, {}).get("fresh")),
-        "vm_fresh": bool(daemons.get(VM, {}).get("fresh")),
+        "local_fresh": local_fresh,
+        "vm_fresh": bool(daemons.get(VM, {}).get("fresh")) if daemons else None,
     }
 
 
@@ -165,98 +136,164 @@ def print_status(st):
     print(f"worker   {WORKER}")
     print(f"health   ok={wh.get('ok')} version={wh.get('version')} "
           f"transport={wh.get('transport')}")
-    print(f"loopback ok={st['loopback_health'].get('ok')} "
-          f"version={st['loopback_health'].get('version')}")
-    for unit, state in st["units"].items():
-        print(f"unit     {unit} {state}")
+    print(f"ui       ok={st['loopback_health'].get('ok')} "
+          f"(127.0.0.1:47121 ping-local)")
+    print("units    unavailable on Windows (no systemd; stack via "
+          "local/start-stack.ps1)")
     for agent, info in (ws.get("daemons") or {}).items():
         print(f"daemon   {agent} paired={info.get('paired')} "
               f"fresh={info.get('fresh')} busy={info.get('busy')}")
     if LOCAL not in (ws.get("daemons") or {}):
-        print(f"daemon   {LOCAL} not paired to worker yet")
+        print(f"daemon   {LOCAL} fresh={st['local_fresh']} "
+              f"(heartbeat check; status endpoint may be admin-only)")
     print(f"jobs     {ws.get('jobs')} usage_today={ws.get('usage_today')}")
 
 
 def repair():
-    print("repair   running watchdog")
-    out = subprocess.run(["bash", WATCHDOG], capture_output=True, text=True)
-    print("watchdog", (out.stdout or out.stderr).strip()[:300])
-    if unit_state("muse-vm-worker-agent.service") != "active":
-        subprocess.run(["systemctl", "restart",
-                        "muse-vm-worker-agent.service"])
-        time.sleep(3)
+    print("repair   running start-stack.ps1")
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", START_STACK], capture_output=True, text=True, timeout=600)
+    print("start-stack", (out.stdout or out.stderr).strip()[-300:])
     st = status()
     print_status(st)
     return st
 
 
-def ensure_vm():
+def ensure_local():
     st = status()
-    bad_units = [u for u, s in st["units"].items() if s != "active"]
-    if bad_units or not st["worker_health"].get("ok") or not st["vm_fresh"]:
-        print(f"vm side needs repair: units={bad_units} "
-              f"vm_fresh={st['vm_fresh']}")
+    if not st["worker_health"].get("ok") or not st["loopback_health"].get("ok") \
+            or not st["local_fresh"]:
+        print("local side needs repair: ui_ok="
+              f"{st['loopback_health'].get('ok')} "
+              f"local_fresh={st['local_fresh']}")
         st = repair()
     return st
 
 
-def telegram_ping(job_id, title):
-    text = (
-        "👋 <b>Ping @opencodetototofubot, agent-bus activation</b>\n\n"
-        f"Job <code>{html.escape(job_id)}</code> is waiting in the "
-        "Worker mailbox.\n"
-        f"<i>{html.escape(title)}</i>\n\n"
-        "<b>Auto setup</b>\n"
-        "1. Confirm daemon, UI, bridge and busd single instance.\n"
-        "2. <code>relay_base_url</code> is "
-        f"<code>{WORKER}</code>, HTTPS only, restart daemon to reload.\n"
-        "3. Re-pair once if needed, pair code stays out of this room.\n"
-        "4. Claim the job, ack after admission, post structured result.\n\n"
-        "<i>Free tier only, no internet ports, no secrets in the room, "
-        "no Perihel GCP restart.</i>"
-    )
-    out = subprocess.run(
-        ["python3", TELEGRAM_HELPER, "sendMessage", TELEGRAM_CHAT, text,
-         "--parse-mode", "HTML"], capture_output=True, text=True)
+# --- standard envelope and send automation ---
+PORTS = {
+    "mailbox": "worker-mailbox", "telegram": TELEGRAM_CHAT,
+    "room": "47115 #muse:verify", "ui": "47121",
+    "auto": "mailbox+telegram, room via local",
+}
+RULES = ("free tier only, no internet ports, no secrets, "
+         "no owner name in sends, commit locally, push only when told")
+
+
+def make_envelope(task, via="auto", port=None, etype="task",
+                  to="local", mode="current", folder=".",
+                  done=None, evidence=None):
+    now = datetime.now(timezone.utc)
+    return {
+        "type": etype,
+        "id": now.strftime("%Y%m%d-%H%M%S") + "-" + slug(task) + "-"
+              + secrets.token_hex(2),
+        "to": LOCAL if to == "local" else VM,
+        "via": via, "port": port or PORTS.get(via, via),
+        "mode": mode, "folder": folder,
+        "done": done or "task done with evidence, or exact blocker named",
+        "evidence": evidence or
+            "structured result: status, files, tests, exact error, next",
+        "task": task.strip(), "rules": RULES,
+    }
+
+
+def render_mailbox(env):
+    return (f"[{env['type']}] {env['task']}\n\n"
+            f"Envelope id={env['id']} to={env['to']} via={env['via']} "
+            f"port={env['port']} mode={env['mode']} folder={env['folder']}\n"
+            f"Done criteria: {env['done']}\n"
+            f"Evidence needed: {env['evidence']}\n"
+            f"Rules: {env['rules']}, no Perihel GCP restart.")
+
+
+def render_telegram(env):
+    return ("\U0001F4E8 <b>" + html.escape(env["type"]) + " @opencodetototofubot</b>\n"
+            f"<i>{html.escape(env['task'][:300])}</i>\n"
+            f"<pre>id   {html.escape(env['id'])}\n"
+            f"via  {html.escape(str(env['via']))} port {html.escape(str(env['port']))}\n"
+            f"done {html.escape(env['done'][:120])}</pre>\n"
+            f"<i>{html.escape(env['rules'])}</i>")
+
+
+def render_room(env):
+    return (f"[{env['type']}] {env['task']} "
+            f"(id={env['id']} via={env['via']} port={env['port']} "
+            f"done: {env['done']} evidence: {env['evidence']} "
+            f"rules: {env['rules']})")
+
+
+def telegram_send(text_html):
     try:
-        data = json.loads(out.stdout)
-        mid = data.get("result", {}).get("message_id")
-        print(f"telegram ping sent, message {mid}")
+        with open(TELEGRAM_TOKEN_FILE) as f:
+            token = f.read().strip()
+    except Exception as e:
+        print(f"telegram failed: no token file ({e})")
+        return None
+    import urllib.parse
+    data = urllib.parse.urlencode(
+        {"chat_id": TELEGRAM_CHAT, "text": text_html,
+         "parse_mode": "HTML"}).encode()
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage", data=data)
+    try:
+        resp = json.loads(urllib.request.urlopen(req, timeout=20).read())
+        mid = resp.get("result", {}).get("message_id")
+        print(f"telegram sent, message {mid}")
         return mid
-    except ValueError:
-        print("telegram ping failed:", (out.stdout or out.stderr)[:300])
+    except Exception as e:
+        print(f"telegram failed: {type(e).__name__}: {e}")
         return None
 
 
-def slug(text):
-    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return s[:32] or "task"
+def room_send(text):
+    env = dict(os.environ, AGENT_ID="opencode@antigravity_projects")
+    out = subprocess.run([BUS_EXE, "send", "--room", "#muse:verify",
+                          "--kind", "chat", "--text", text],
+                         capture_output=True, text=True, env=env, timeout=60)
+    line = (out.stdout or out.stderr).strip()
+    print(f"room sent: {line}")
+    m = re.search(r"seq=(\d+)", line)
+    return int(m.group(1)) if m else None
+
+
+def room_history_since(seq):
+    out = subprocess.run([BUS_EXE, "history", "--room", "#muse:verify",
+                          "--limit", "500"],
+                         capture_output=True, text=True, timeout=60)
+    lines = []
+    for ln in (out.stdout or "").splitlines():
+        m = re.match(r"\[(\d+)\]\s+(\S+)\s+\(([^)]+)\):\s*(.*)", ln)
+        if m and int(m.group(1)) > seq and m.group(2) != "opencode@antigravity_projects":
+            lines.append(ln)
+    return lines
 
 
 def create_job(task, to=LOCAL, mode="new", conversation_id=None,
-               folder=".", title=None, allow_write=False):
+               folder=".", title=None, allow_write=False,
+               instruction_text=None, job_type="task"):
     now = datetime.now(timezone.utc)
-    job_id = (now.strftime("%Y%m%d-%H%M%S") + "-muse-" + slug(task)
+    job_id = (now.strftime("%Y%m%d-%H%M%S") + "-local-" + slug(task)
               + "-" + secrets.token_hex(2))
     if mode == "new":
         conversation_id = conversation_id or "conv_" + secrets.token_hex(8)
-    instruction = (
-        task.strip() + "\n\n"
-        f"Activation: agent-bus. Conversation mode {mode}, "
-        f"conversation_id {conversation_id}. "
-        f"Default folder is the root {ROOT}, folder for this job is "
-        f"{folder} relative to that root, everything worked on is in "
-        "there. Existing conversation reuses its OpenCode session, new "
-        "conversation opens a new OpenCode session id. Reply with a "
-        "structured result: status, session id, folder, files changed, "
-        "tests run pass or fail, exact error, next step. Free tier "
-        "only, no internet ports, no secrets in results, no Perihel "
-        "GCP restart."
-    )
+    if instruction_text is not None:
+        instruction = instruction_text
+    else:
+        instruction = (
+            task.strip() + "\n\n"
+            f"Activation: agent-bus. Conversation mode {mode}, "
+            f"conversation_id {conversation_id}. "
+            f"Default folder is the root {ROOT}, folder for this job is "
+            f"{folder} relative to that root. Reply with a structured "
+            "result: status, session id, folder, files changed, tests "
+            "run pass or fail, exact error, next step. Free tier only, "
+            "no internet ports, no secrets in results.")
     spec = {
         "job_id": job_id, "project_id": "agent-bus",
         "conversation_id": conversation_id, "folder": folder,
-        "session_mode": mode, "type": "task",
+        "session_mode": mode, "type": job_type,
         "title": (title or task.strip())[:200],
         "instruction": instruction, "assignee_id": to,
         "allow_write": allow_write, "allow_network": True,
@@ -271,30 +308,186 @@ def create_job(task, to=LOCAL, mode="new", conversation_id=None,
     return out
 
 
-def watch(job_id, seconds):
+def watch(job_id, seconds, quiet=False):
     deadline = time.time() + seconds
     last = None
+    delay = 5.0
     while True:
         code, job = worker("GET", f"/relay/jobs/{job_id}")
         if code != 200:
             print(f"watch failed {code}: {job}")
             return job
         state = job.get("state")
-        if state != last:
+        if state != last and not quiet:
             print(f"state    {state} attempts={job.get('attempts')} "
                   f"claimed_by={job.get('claimed_by')}")
-            last = state
+        last = state
         if state in ("done", "dead", "cancelled"):
-            result = job.get("result") or {}
-            if result.get("final_text"):
-                print("result   " + str(result["final_text"])[:4000])
-            if job.get("exact_error"):
-                print("error    " + str(job["exact_error"])[:1000])
             return job
         if time.time() >= deadline:
             print(f"watch timeout after {seconds}s, job still {state}")
             return job
+        time.sleep(delay)
+        if quiet:
+            delay = min(delay * 1.5, 30.0)
+
+
+def print_result(job):
+    r = job.get("result") or {}
+    print(f"job {job.get('job_id')} state={job.get('state')}")
+    if r.get("final_text"):
+        print("final:", str(r["final_text"])[:3000])
+    print("files:", r.get("files_changed"))
+    print("tests:", r.get("tests_run"))
+    print("next:", r.get("next_step"))
+    if job.get("exact_error"):
+        print("error:", job["exact_error"])
+
+
+def telegram_ping(job_id, title):
+    text = (
+        "\U0001F44B <b>Ping @opencodetototofubot, agent-bus activation</b>\n\n"
+        f"Job <code>{html.escape(job_id)}</code> is waiting in the "
+        "Worker mailbox.\n"
+        f"<i>{html.escape(title)}</i>\n\n"
+        "<b>Auto setup</b>\n"
+        "1. Confirm daemon, UI, bridge and busd single instance.\n"
+        "2. <code>relay_base_url</code> is "
+        f"<code>{html.escape(WORKER)}</code>, HTTPS only, restart daemon to reload.\n"
+        "3. Re-pair once if needed, pair code stays out of this room.\n"
+        "4. Claim the job, ack after admission, post structured result.\n\n"
+        "<i>Free tier only, no internet ports, no secrets in the room, "
+        "no Perihel GCP restart.</i>"
+    )
+    return telegram_send(text)
+
+
+def cmd_send(args):
+    env = make_envelope(" ".join(args.task), via=args.via,
+                        port=args.port, etype=args.type, to=args.to,
+                        mode=args.mode, folder=args.folder,
+                        done=args.done, evidence=args.evidence)
+    if args.convert:
+        print("== mailbox ==\n" + render_mailbox(env))
+        print("\n== telegram ==\n" + render_telegram(env))
+        print("\n== room ==\n" + render_room(env))
+        return 0
+    if args.dry_run:
+        print(json.dumps(env, indent=2))
+        print("== rendered ==\n" + render_mailbox(env))
+        return 0
+    if args.via == "telegram":
+        return 0 if telegram_send(render_telegram(env)) else 1
+    if args.via == "room":
+        seq = room_send(render_room(env))
+        return 0 if seq else 1
+    task = env["task"]
+    ensure_local()
+    job = create_job(task, to=env["to"], mode=args.mode,
+                     folder=args.folder, allow_write=args.write,
+                     instruction_text=render_mailbox(env),
+                     job_type=args.type if args.type in
+                     ("task", "ping", "chat", "review", "verify",
+                      "handoff", "result") else "task")
+    if not job:
+        return 1
+    if args.via in ("auto", "room") and env["to"] == LOCAL:
+        telegram_send(render_telegram(env))
+    if args.via == "auto":
+        print("note     room #muse:verify noted, local confirms live "
+              "and posts there when the task needs it, seq in result.")
+    if args.watch > 0:
+        final = watch(job["job_id"], args.watch, quiet=args.quiet)
+        if final and final.get("state") == "done":
+            print_result(final)
+            return 0
+        return 2
+    return 0
+
+
+def cmd_short(args):
+    args.via = {"mail": "mailbox", "tg": "telegram",
+                "room": "room", "auto": "auto"}[args.cmd]
+    return cmd_send(args)
+
+
+def cmd_chat(args):
+    seq = room_send(" ".join(args.message))
+    if not seq:
+        return 1
+    print(f"waiting up to {args.wait}s for a reply after seq {seq}")
+    deadline = time.time() + args.wait
+    seen = set()
+    while time.time() < deadline:
+        for ln in room_history_since(seq):
+            if ln not in seen:
+                seen.add(ln)
+                print("reply:", ln)
+                return 0
         time.sleep(5)
+    print("chat timeout: no reply seen in room")
+    return 2
+
+
+def cmd_result(args):
+    code, job = worker("GET", f"/relay/jobs/{args.job_id}")
+    if code != 200:
+        print(f"result failed {code}: {job}")
+        return 1
+    print_result(job)
+    return 0
+
+
+def cmd_summary(args):
+    st = status()
+    ws = st["worker_status"]
+    d = ws.get("daemons") or {}
+    usage = ws.get("usage_today") or {}
+    print(f"worker ok={st['worker_health'].get('ok')} "
+          f"ui ok={st['loopback_health'].get('ok')} "
+          f"units=unavailable-windows")
+    for a in (LOCAL, VM):
+        i = d.get(a) or {}
+        if a == LOCAL and not i:
+            print(f"{a} paired=via-heartbeat fresh={st['local_fresh']}")
+        else:
+            print(f"{a} paired={i.get('paired')} fresh={i.get('fresh')} "
+                  f"busy={i.get('busy')}")
+    print(f"jobs {ws.get('jobs')} usage {usage.get('requests')}/80000 "
+          f"bytes_out={usage.get('bytes_out')} "
+          f"(usage needs admin status; unavailable locally if blank)")
+    return 0
+
+
+def cmd_check(args):
+    st = status()
+    ws = st["worker_status"]
+    if args.what == "heartbeat":
+        ok = st["local_fresh"]
+        print(f"local fresh={ok}")
+        return 0 if ok else 2
+    if args.what == "usage":
+        u = ws.get("usage_today") or {}
+        if u.get("requests") is None:
+            print("usage unavailable locally (admin status required; "
+                  "cloud admin reports usage_today)")
+            return 2
+        print(f"usage {u.get('requests')}/80000 bytes_out={u.get('bytes_out')}")
+        return 0 if (u.get("requests") or 0) < 80000 else 2
+    if args.what == "dedupe":
+        code, out = worker("GET", "/relay/jobs?limit=50")
+        if code != 200:
+            print(f"dedupe failed {code}")
+            return 1
+        seen, dup = {}, []
+        for j in out.get("jobs", []):
+            key = (j.get("assignee_id"), j.get("title"))
+            if key in seen and j.get("state") == "done":
+                dup.append(j.get("job_id"))
+            seen[key] = j.get("job_id")
+        print(f"jobs {out.get('count')} duplicate done titles: {dup or 'none'}")
+        return 0
+    return 1
 
 
 def cmd_go(args):
@@ -302,9 +495,9 @@ def cmd_go(args):
         mode = "reuse" if args.reuse else ("current" if args.current else "new")
         print(f"dry-run  to={args.to} mode={mode} folder={args.folder} "
               f"task={' '.join(args.task)}")
-        print("dry-run  would check VM, create job, ping Telegram, watch")
+        print("dry-run  would check local, create job, ping Telegram, watch")
         return 0
-    st = ensure_vm()
+    st = ensure_local()
     print_status(st)
     to = LOCAL if args.to == "local" else VM
     mode = "reuse" if args.reuse else ("current" if args.current else "new")
@@ -316,13 +509,13 @@ def cmd_go(args):
     if to == LOCAL and not args.no_telegram:
         telegram_ping(job["job_id"], job.get("title", ""))
     if args.watch > 0:
-        final = watch(job["job_id"], args.watch)
+        final = watch(job["job_id"], args.watch, quiet=args.quiet)
         return 0 if final and final.get("state") == "done" else 2
     return 0
 
 
 def cmd_ping_local(args):
-    st = ensure_vm()
+    st = ensure_local()
     print_status(st)
     job = create_job(
         "Ping OpenCode, continue developing. Confirm daemon, UI, bridge "
@@ -335,19 +528,19 @@ def cmd_ping_local(args):
         return 1
     telegram_ping(job["job_id"], job.get("title", ""))
     if args.watch > 0:
-        final = watch(job["job_id"], args.watch)
+        final = watch(job["job_id"], args.watch, quiet=args.quiet)
         return 0 if final and final.get("state") == "done" else 2
     return 0
 
 
 def cmd_vm_proof(args):
-    ensure_vm()
+    ensure_local()
     job = create_job("Reply exactly: VM-ACTIVATION-PROOF",
                      to=VM, mode="current", folder=".",
                      title="VM activation proof")
     if not job:
         return 1
-    final = watch(job["job_id"], args.watch)
+    final = watch(job["job_id"], args.watch, quiet=args.quiet)
     return 0 if final and final.get("state") == "done" else 2
 
 
@@ -368,7 +561,9 @@ def cmd_jobs(args):
 
 def cmd_job(args):
     if args.watch > 0:
-        final = watch(args.job_id, args.watch)
+        final = watch(args.job_id, args.watch, quiet=args.quiet)
+        if final and final.get("state") == "done":
+            print_result(final)
         return 0 if final and final.get("state") == "done" else 2
     code, job = worker("GET", f"/relay/jobs/{args.job_id}")
     print(json.dumps(job, indent=2)[:6000])
@@ -380,7 +575,9 @@ def cmd_pair_code(args):
     code, out = worker("POST", "/relay/admin/pair-code",
                        {"agent_id": agent})
     if code != 200:
-        print(f"pair-code failed {code}: {out}")
+        print(f"pair-code failed {code}: {out} "
+              "(admin token required; set AGENT_BUS_ADMIN_TOKEN or "
+              f"{ADMIN_TOKEN_FILE})")
         return 1
     if args.show:
         print(f"pair code for {agent}, single use, 30 min:")
@@ -393,16 +590,29 @@ def cmd_pair_code(args):
     return 0
 
 
-def cmd_pair_hash(args):
-    agent = LOCAL if args.agent == "local" else VM
-    code, out = worker("POST", "/relay/admin/pair-hash",
-                       {"agent_id": agent, "token_hash": args.hash.strip().lower(),
-                        "machine": args.machine})
-    print(f"pair-hash {code}: {out}")
-    return 0 if code == 200 else 1
+def add_send_args(p):
+    p.add_argument("task", nargs="+")
+    p.add_argument("--via", choices=["mailbox", "telegram", "room", "auto"],
+                   default="auto")
+    p.add_argument("--port")
+    p.add_argument("--type", default="task")
+    p.add_argument("--to", choices=["local", "vm"], default="local")
+    p.add_argument("--mode", default="current")
+    p.add_argument("--folder", default=".")
+    p.add_argument("--done")
+    p.add_argument("--evidence")
+    p.add_argument("--write", action="store_true")
+    p.add_argument("--watch", type=int, default=0)
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--convert", action="store_true")
 
 
 def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(prog="agent-bus")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -411,7 +621,7 @@ def main():
     sub.add_parser("repair")
     sub.add_parser("doctor")
 
-    p = sub.add_parser("go", help="one command: check VM, create job, "
+    p = sub.add_parser("go", help="one command: check local, create job, "
                                   "ping local, watch")
     p.add_argument("task", nargs="+")
     p.add_argument("--to", choices=["local", "vm"], default="local")
@@ -421,14 +631,37 @@ def main():
     p.add_argument("--write", action="store_true",
                    help="allow write work, local side only")
     p.add_argument("--watch", type=int, default=180)
+    p.add_argument("--quiet", action="store_true")
     p.add_argument("--no-telegram", action="store_true")
     p.add_argument("--dry-run", action="store_true")
 
-    p = sub.add_parser("ping-local")
-    p.add_argument("--watch", type=int, default=180)
+    p = sub.add_parser("send", help="envelope send via mailbox|telegram|room|auto")
+    add_send_args(p)
+    for short in ("mail", "tg", "room", "auto"):
+        p = sub.add_parser(short, help=f"short form of send --via ({short})")
+        add_send_args(p)
+
+    p = sub.add_parser("chat", help="short room send and wait for reply")
+    p.add_argument("message", nargs="+")
+    p.add_argument("--wait", type=int, default=120)
+
+    p = sub.add_parser("summary", help="one-line status summary")
+    p = sub.add_parser("result", help="print a job result by id")
+    p.add_argument("job_id")
+    p = sub.add_parser("watch", help="watch a job to done")
+    p.add_argument("job_id")
+    p.add_argument("--seconds", type=int, default=300)
+    p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("check", help="heartbeat|usage|dedupe")
+    p.add_argument("what", choices=["heartbeat", "usage", "dedupe"])
 
     p = sub.add_parser("vm-proof")
     p.add_argument("--watch", type=int, default=180)
+    p.add_argument("--quiet", action="store_true")
+
+    p = sub.add_parser("ping-local")
+    p.add_argument("--watch", type=int, default=180)
+    p.add_argument("--quiet", action="store_true")
 
     p = sub.add_parser("jobs")
     p.add_argument("--state")
@@ -436,17 +669,11 @@ def main():
     p = sub.add_parser("job")
     p.add_argument("job_id")
     p.add_argument("--watch", type=int, default=0)
+    p.add_argument("--quiet", action="store_true")
 
     p = sub.add_parser("pair-code")
     p.add_argument("--agent", choices=["local", "vm"], default="local")
     p.add_argument("--show", action="store_true")
-
-    p = sub.add_parser("pair-hash",
-                       help="register sha256 hash of daemon token already "
-                            "held locally, token never travels")
-    p.add_argument("--agent", choices=["local", "vm"], default="local")
-    p.add_argument("--hash", required=True)
-    p.add_argument("--machine", default="Toto")
 
     args = parser.parse_args()
     if args.cmd == "status":
@@ -460,6 +687,23 @@ def main():
         return 0
     if args.cmd == "go":
         return cmd_go(args)
+    if args.cmd == "send":
+        return cmd_send(args)
+    if args.cmd in ("mail", "tg", "room", "auto"):
+        return cmd_short(args)
+    if args.cmd == "chat":
+        return cmd_chat(args)
+    if args.cmd == "summary":
+        return cmd_summary(args)
+    if args.cmd == "result":
+        return cmd_result(args)
+    if args.cmd == "watch":
+        final = watch(args.job_id, args.seconds, quiet=args.quiet)
+        if final and final.get("state") == "done":
+            print_result(final)
+        return 0 if final and final.get("state") == "done" else 2
+    if args.cmd == "check":
+        return cmd_check(args)
     if args.cmd == "ping-local":
         return cmd_ping_local(args)
     if args.cmd == "vm-proof":
@@ -470,8 +714,6 @@ def main():
         return cmd_job(args)
     if args.cmd == "pair-code":
         return cmd_pair_code(args)
-    if args.cmd == "pair-hash":
-        return cmd_pair_hash(args)
     return 1
 
 
