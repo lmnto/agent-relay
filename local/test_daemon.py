@@ -108,6 +108,21 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(env["author_id"], "local:opencode:c1")
         self.assertEqual(env["session_id"], sid)
 
+    def test_ping_job_auto_replies_without_admission(self):
+        # Priority-0: ping jobs must not spend a session turn.
+        d = make_daemon(self.tmp, current="ses_current")
+        d.conversations.put("c1", "ses_current", "proj")
+        env = d.process_one({"job_id": "ping1", "type": "ping",
+                             "conversation_id": "c1",
+                             "instruction": "ping?"})
+        self.assertEqual(env["status"], "done")
+        self.assertEqual(d.oc.admits, [])  # zero session admissions
+        kinds = [c[0] for c in d.relay.calls]
+        self.assertIn("result", kinds)
+        self.assertNotIn("admitted", kinds)
+        self.assertIn("ses_current", env["final_text"])
+        self.assertEqual(env["author_id"], "local:opencode:c1")
+
     def test_deterministic_id_stable(self):
         a = dm.deterministic_admission_id("j", "c", "ses_x")
         self.assertEqual(a, dm.deterministic_admission_id("j", "c", "ses_x"))

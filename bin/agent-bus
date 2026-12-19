@@ -570,6 +570,58 @@ def cmd_job(args):
     return 0 if code == 200 else 1
 
 
+def _load_cfg():
+    with open(CONFIG) as f:
+        return json.load(f)
+
+
+def _conv_map():
+    sys.path.insert(0, os.path.join(REPO, "local"))
+    import daemon as dm
+    return dm, dm.ConversationMap(_load_cfg()["state_dir"])
+
+
+def cmd_conv(args):
+    cfg = _load_cfg()
+    dm, cmap = _conv_map()
+    if args.conv_action == "list":
+        print(f"current_session_id={cfg.get('current_session_id')} "
+              f"general_conversation_id={cfg.get('general_conversation_id') or '(empty)'}")
+        print(f"mapped={len(cmap.data)} (relay heartbeat mirrors these "
+              "known_conversations to the cloud for enquiry)")
+        for cid, e in sorted(cmap.data.items()):
+            print(f"{cid} -> {e.get('session_id')} folder={e.get('folder_rel')} "
+                  f"title={e.get('title')}")
+        return 0
+    if args.conv_action == "show":
+        e = cmap.get(args.cid)
+        if not e:
+            print(f"no mapping for {args.cid}")
+            return 2
+        print(json.dumps({"conversation_id": args.cid, **e}, indent=1))
+        return 0
+    if args.conv_action == "link":
+        cmap.put(args.cid, args.session_id, args.folder, title=args.title)
+        print(f"linked {args.cid} -> {args.session_id} folder={args.folder} "
+              "(daemon will route mode=reuse jobs for this cid here)")
+        return 0
+    if args.conv_action == "new":
+        cid = args.cid or "conv_" + secrets.token_hex(8)
+        try:
+            folder_abs = dm.resolve_folder(cfg.get("root", ROOT), args.folder)
+        except Exception as e:
+            print(f"conv new failed: {type(e).__name__}: {e}")
+            return 1
+        title = " ".join(args.title) if args.title else f"relay:{cid}"
+        sid = dm.OpenCodeClient().create_session(title, folder_abs)
+        cmap.put(cid, sid, args.folder, title=title)
+        print(f"created conversation_id={cid} session_id={sid} "
+              f"folder={args.folder} (cloud job with mode=new/reuse + "
+              "this cid routes here)")
+        return 0
+    return 1
+
+
 def cmd_pair_code(args):
     agent = LOCAL if args.agent == "local" else VM
     code, out = worker("POST", "/relay/admin/pair-code",
@@ -671,6 +723,21 @@ def main():
     p.add_argument("--watch", type=int, default=0)
     p.add_argument("--quiet", action="store_true")
 
+    p = sub.add_parser("conv", help="task-based conversations: list/show/new/link")
+    conv_sub = p.add_subparsers(dest="conv_action", required=True)
+    conv_sub.add_parser("list")
+    pn = conv_sub.add_parser("new")
+    pn.add_argument("title", nargs="+")
+    pn.add_argument("--folder", default=".")
+    pn.add_argument("--cid")
+    pl = conv_sub.add_parser("link")
+    pl.add_argument("cid")
+    pl.add_argument("session_id")
+    pl.add_argument("--folder", default=".")
+    pl.add_argument("--title")
+    ps = conv_sub.add_parser("show")
+    ps.add_argument("cid")
+
     p = sub.add_parser("pair-code")
     p.add_argument("--agent", choices=["local", "vm"], default="local")
     p.add_argument("--show", action="store_true")
@@ -712,6 +779,8 @@ def main():
         return cmd_jobs(args)
     if args.cmd == "job":
         return cmd_job(args)
+    if args.cmd == "conv":
+        return cmd_conv(args)
     if args.cmd == "pair-code":
         return cmd_pair_code(args)
     return 1
