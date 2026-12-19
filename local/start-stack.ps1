@@ -31,15 +31,15 @@ if (-not (Test-Running "busd.exe")) {
   Write-Host "busd started"
 }
 if (-not (Test-Running "daemon.py*config")) {
-  Start-Process -FilePath $py -ArgumentList @("local\daemon.py","--config","local\config.json") -WorkingDirectory $wt -RedirectStandardOutput "$env:USERPROFILE\.agent-relay\daemon.log" -RedirectStandardError "$env:USERPROFILE\.agent-relay\daemon.err.log" -WindowStyle Hidden
+  Start-Process -FilePath $py -ArgumentList @("-u","local\daemon.py","--config","local\config.json") -WorkingDirectory $wt -RedirectStandardOutput "$env:USERPROFILE\.agent-relay\daemon.log" -RedirectStandardError "$env:USERPROFILE\.agent-relay\daemon.err.log" -WindowStyle Hidden
   Write-Host "daemon started"
 }
 if (-not (Test-Running "ui_server.py")) {
-  Start-Process -FilePath $py -ArgumentList @("local\ui_server.py","--config","local\config.json","--port","47121") -WorkingDirectory $wt -RedirectStandardOutput "$env:USERPROFILE\.agent-relay\ui.log" -RedirectStandardError "$env:USERPROFILE\.agent-relay\ui.err.log" -WindowStyle Hidden
+  Start-Process -FilePath $py -ArgumentList @("-u","local\ui_server.py","--config","local\config.json","--port","47121") -WorkingDirectory $wt -RedirectStandardOutput "$env:USERPROFILE\.agent-relay\ui.log" -RedirectStandardError "$env:USERPROFILE\.agent-relay\ui.err.log" -WindowStyle Hidden
   Write-Host "ui started (http://127.0.0.1:47121/)"
 }
 if (-not (Test-Running "bus_relay_bridge.py")) {
-  Start-Process -FilePath $py -ArgumentList @("local\bus_relay_bridge.py","--config","local\config.json") -WorkingDirectory $wt -RedirectStandardOutput "$env:USERPROFILE\.agent-relay\bridge.log" -RedirectStandardError "$env:USERPROFILE\.agent-relay\bridge.err.log" -WindowStyle Hidden
+  Start-Process -FilePath $py -ArgumentList @("-u","local\bus_relay_bridge.py","--config","local\config.json") -WorkingDirectory $wt -RedirectStandardOutput "$env:USERPROFILE\.agent-relay\bridge.log" -RedirectStandardError "$env:USERPROFILE\.agent-relay\bridge.err.log" -WindowStyle Hidden
   Write-Host "bridge started"
 }
 $shim = "$env:USERPROFILE\.agent-bus\stream-inject.cmd"
@@ -50,7 +50,7 @@ if (-not (Test-Path $bridgePy)) {
 }
 if (Test-Path $bridgePy) {
   $cfgSid = (Get-Content "$wt\local\config.json" -Raw | ConvertFrom-Json).current_session_id
-  "@echo off`r`n$py `"$bridgePy`" --session-id $cfgSid" | Out-File -Encoding ascii $shim
+  "@echo off`r`n$py -u `"$bridgePy`" --session-id $cfgSid" | Out-File -Encoding ascii $shim
   $listenRunning = Get-CimInstance Win32_Process |
     Where-Object { $_.Name -eq 'bus.exe' -and $_.CommandLine -like '*listen*' }
   if (-not $listenRunning) {
