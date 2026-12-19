@@ -66,4 +66,11 @@ if (-not $httpRunning -and (Test-Path $tokFile)) {
   Start-Process -FilePath "$busDir\bus.exe" -ArgumentList @("http","--room","#muse:verify","--http-port","47115","--token",$tok) -WindowStyle Hidden -RedirectStandardOutput "$env:USERPROFILE\.agent-bus\http-muse-verify.log" -RedirectStandardError "$env:USERPROFILE\.agent-bus\http-muse-verify.err.log"
   Write-Host "bus http page started (47115, #muse:verify)"
 }
+$tgRunning = Get-CimInstance Win32_Process |
+  Where-Object { $_.Name -eq 'bus.exe' -and $_.CommandLine -like '*telegram*' }
+$tgTokFile = "$env:USERPROFILE\.agent-bus\telegram.token"
+if (-not $tgRunning -and (Test-Path $tgTokFile)) {
+  Start-Process -FilePath "$busDir\bus.exe" -ArgumentList @("telegram","--room","#muse:verify","--chat=-5312549577","--token-file",$tgTokFile) -WindowStyle Hidden -RedirectStandardOutput "$env:USERPROFILE\.agent-bus\telegram-bridge.log" -RedirectStandardError "$env:USERPROFILE\.agent-bus\telegram-bridge.err.log"
+  Write-Host "telegram bridge started (chat -5312549577 <-> #muse:verify)"
+}
 Write-Host "stack OK"
