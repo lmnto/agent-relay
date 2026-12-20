@@ -517,6 +517,35 @@ class Daemon:
         """Job arrives already claimed by claim_next (lease server-side)."""
         job_id = job["job_id"]
         jtype = job.get("type", "task")
+        if jtype == "ping":
+            # Priority-0 wake check: answered by the daemon itself with
+            # no synthetic admission, so a ping costs zero session
+            # tokens. Presence/heartbeat is touched so the caller can
+            # confirm freshness from the result alone.
+            hb_ok = False
+            try:
+                hb_ok = bool(self.relay.heartbeat(
+                    self.heartbeat_payload()).get("ok"))
+            except Exception:
+                hb_ok = False
+            cid = job.get("conversation_id")
+            env = {
+                "job_id": job_id, "admission_id": "",
+                "conversation_id": cid,
+                "session_id": self.cfg.get("current_session_id", ""),
+                "folder": job.get("folder", "."),
+                "author_id": self.result_author_id(cid),
+                "status": "done",
+                "final_text": (
+                    f"ping ok: daemon alive, heartbeat_ok={hb_ok}, "
+                    f"session={self.cfg.get('current_session_id', '')}, "
+                    f"relay={getattr(self.relay, 'base', '')}, ts={int(time.time())}"),
+                "files_changed": [], "tests_run": [],
+                "artifact_links": [], "exact_error": None,
+                "next_step": "ping answered by daemon, no session turn spent",
+            }
+            self.relay.post_result(job_id, env)
+            return env
         if jtype not in JOB_TYPES:
             err = f"unsupported job type: {jtype}"
             self.relay.release(job_id, err)
