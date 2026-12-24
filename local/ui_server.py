@@ -15,8 +15,9 @@ the response says so.
 
 Run: python ui_server.py [--port 47121] [--config config.json]
 """
-import argparse, json, os, subprocess, sys, urllib.request
+import argparse, datetime, json, os, re, subprocess, sys, time, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import daemon as dm
@@ -31,6 +32,10 @@ _STARTED_AT = _time_mod.time()
 _RELAY_CLIENT = None
 _EVENT_CURSOR = 0
 _EVENT_CACHE = []
+_BUS_CURSOR = 0
+_BUS_EVENT_CACHE = []
+_BUS_HISTORY_LOCK = Lock()
+BUS_HISTORY_LIMIT = 200
 
 
 def relay_client(cfg):
@@ -81,19 +86,72 @@ def fetch_events_incremental(cfg):
 def bus_history(cfg):
     bus = os.path.join(cfg.get("root", dm.ROOT_DEFAULT), "doing-projects", "agent-bus",
                        "target", "debug", "bus.exe")
-    if not os.path.exists(bus):
-        return []
-    try:
-        out = subprocess.run([bus, "history", "--room", "#muse:verify",
-                              "--since", "0", "--limit", "200"],
-                             capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=8).stdout
-    except Exception:
-        return []
-    events = [{"seq": m["seq"], "author_id": m["author_id"], "kind": "message",
-               "conversation_id": "general", "body": m["body"]}
-              for m in parse_bus_history(out)]
-    return events[-40:]
+    global _BUS_CURSOR, _BUS_EVENT_CACHE
+    with _BUS_HISTORY_LOCK:
+        if not os.path.exists(bus):
+            return list(_BUS_EVENT_CACHE[-40:])
+        try:
+            out = subprocess.run([bus, "history", "--room", "#muse:verify",
+                                  "--since", str(_BUS_CURSOR), "--limit", str(BUS_HISTORY_LIMIT)],
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=8).stdout
+        except Exception:
+            return list(_BUS_EVENT_CACHE[-40:])
+        events = [{"seq": m["seq"], "author_id": m["author_id"], "kind": m["kind"],
+                   "conversation_id": "general", "body": m["body"]}
+                  for m in parse_bus_history(out)]
+        seen = {event.get("seq") for event in _BUS_EVENT_CACHE}
+        for event in events:
+            _BUS_CURSOR = max(_BUS_CURSOR, int(event.get("seq") or 0))
+            if event.get("seq") not in seen:
+                _BUS_EVENT_CACHE.append(unwrap_ui_message(event))
+                seen.add(event.get("seq"))
+        _BUS_EVENT_CACHE = _BUS_EVENT_CACHE[-80:]
+        return list(_BUS_EVENT_CACHE[-40:])
+
+
+def unwrap_ui_message(event):
+    """Remove UI-only transport metadata from a received bus message."""
+    result = dict(event)
+    match = re.match(r"^\[ui id=([0-9a-f]+) ([^\]]+)\]\s?", str(result.get("body") or ""))
+    if not match:
+        return result
+    result["message_id"] = match.group(1)
+    fields = dict(part.split("=", 1) for part in match.group(2).split()
+                  if "=" in part)
+    if fields.get("conversation"):
+        result["conversation_id"] = urllib.parse.unquote(fields["conversation"])
+    if fields.get("to"):
+        result["to"] = urllib.parse.unquote(fields["to"])
+    if fields.get("scope"):
+        result["scope"] = fields["scope"]
+    result["body"] = str(result.get("body") or "")[match.end():]
+    result["delivery_status"] = "Local bus receipt confirmed; recipient delivery and Cue wake unverified."
+    return result
+
+
+def merge_message_sources(relay_events, bus_events, local_events=None):
+    """Merge relay, bus and local echoes without bridge duplicates."""
+    merged = list(relay_events or [])
+    for event in bus_events or []:
+        seq, author, kind = event.get("seq"), event.get("author_id") or "", event.get("kind") or ""
+        body = str(event.get("body") or "")
+        duplicate = any(
+            (str(remote.get("body") or "").startswith("[bus->relay] ") and
+             f"seq={seq} from={author} kind={kind}\n" in str(remote.get("body") or "")) or
+            (body.startswith("[relay->bus] ") and remote.get("seq") is not None and
+             body.startswith(f"[relay->bus] seq={remote['seq']} author={remote.get('author_id')} "))
+            for remote in relay_events or [])
+        if not duplicate:
+            merged.append(event)
+    source_bodies = [str(event.get("body") or "") for event in merged]
+    for event in (local_events or [])[-80:]:
+        message_id = event.get("message_id")
+        if message_id and any(message_id in body for body in source_bodies):
+            continue
+        merged.append(event)
+        source_bodies.append(str(event.get("body") or ""))
+    return merged
 
 
 def bus_ping(cfg, text):
@@ -150,7 +208,8 @@ def collect_state(cfg):
         except Exception:
             pass
         if projects:
-            return "relay-v4", projects, events
+            merge_ui_conversations(projects, cfg["state_dir"])
+            return "relay", projects, merge_message_sources(events, bus_history(cfg), LOCAL_EVENTS)
     except Exception:
         pass
     # --- local fallback ---
@@ -165,7 +224,8 @@ def collect_state(cfg):
                          "title": cfg.get("general_title") or "OpenCode general"})
     projects = [{"project_id": "agent-bus", "title": "agent-bus (general)",
                  "conversations": convs}]
-    events = bus_history(cfg) + LOCAL_EVENTS
+    merge_ui_conversations(projects, cfg["state_dir"])
+    events = merge_message_sources([], bus_history(cfg), LOCAL_EVENTS)
     return "local-fallback", projects, events
 
 
@@ -176,7 +236,7 @@ def identities_view(cfg):
             return [{"agent_id": i.get("agent_id"), "display_name": i.get("display_name"),
                      "kind": i.get("kind"), "symbol": i.get("symbol"),
                      "color": (i.get("avatar") or {}).get("color") or i.get("color"),
-                     "parent_id": i.get("parent_id"), "presence": i.get("presence"),
+                     "parent_id": i.get("parent_id"), "presence": validated_presence(i),
                      "last_seen": i.get("last_seen"), "harness": i.get("harness"),
                      "device": i.get("device"), "capabilities": i.get("capabilities"),
                      "trust": i.get("trust")} for i in rel]
@@ -188,7 +248,7 @@ def identities_view(cfg):
         av = i.get("avatar") or {}
         out.append({"agent_id": i["agent_id"], "display_name": i["display_name"],
                     "kind": i["kind"], "symbol": i["symbol"], "color": av.get("color"),
-                    "parent_id": i.get("parent_id"), "presence": i.get("presence"),
+                    "parent_id": i.get("parent_id"), "presence": validated_presence(i),
                     "last_seen": i.get("last_seen"), "harness": i.get("harness"),
                     "device": i.get("device"), "capabilities": i.get("capabilities"),
                     "trust": i.get("trust")})
@@ -250,6 +310,132 @@ def health_summary(cfg, now=None):
     return out
 
 
+def _timestamp_epoch(value):
+    """Parse relay epoch timestamps and ISO-8601 timestamps without guessing."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        try:
+            return float(raw)
+        except ValueError:
+            try:
+                parsed = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                return parsed.timestamp()
+            except ValueError:
+                return None
+    return None
+
+def validated_presence(identity, now=None):
+    if identity.get("disabled") is True or identity.get("presence") == "disabled" or identity.get("agent_id") == "vm:perihel":
+        return "disabled"
+    presence = identity.get("presence")
+    seen = _timestamp_epoch(identity.get("last_seen"))
+    age = (time.time() if now is None else now) - seen if seen is not None else None
+    return presence if presence in ("online", "busy", "idle") and age is not None and -5 <= age <= 90 else "offline"
+
+def task_status_summary(value):
+    known = {
+        "pending": ("queued", "Queued", "Work is waiting to start."),
+        "queued": ("queued", "Queued", "Work is waiting to start."),
+        "running": ("in_progress", "In progress", "Work is underway."),
+        "active": ("in_progress", "In progress", "Work is underway."),
+        "done": ("completed", "Completed", "Work is marked complete."),
+        "completed": ("completed", "Completed", "Work is marked complete."),
+        "succeeded": ("completed", "Completed", "Work is marked complete."),
+        "failed": ("blocked", "Blocked", "Progress needs attention."),
+        "blocked": ("blocked", "Blocked", "Progress needs attention."),
+        "blocked-approval": ("awaiting_approval", "Awaiting approval", "The next step is waiting for approval."),
+        "approved": ("approved", "Approved", "Approval was recorded."),
+        "rejected": ("declined", "Declined", "The request was declined."),
+        "expired": ("expired", "Expired", "The approval window has expired."),
+    }
+    code, label, rationale = known.get(str(value or "").lower(), ("unknown", "Status unavailable", "No recognized status was recorded."))
+    return {"status_code": code, "status": label, "rationale": rationale}
+
+def ui_conversation_store(state_dir):
+    try:
+        with open(os.path.join(state_dir, "ui-conversations.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return [item for item in data if isinstance(item, dict) and isinstance(item.get("conversation_id"), str)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+def create_ui_conversation(state_dir, requested_title=""):
+    conversations = ui_conversation_store(state_dir)
+    title = re.sub(r"[\x00-\x1f\x7f]", " ", str(requested_title or "")).strip()[:100]
+    if not title:
+        title = f"New conversation {len(conversations) + 1}"
+    item = {"conversation_id": "ui-" + uuid.uuid4().hex[:24], "title": title,
+            "folder": ".", "session_id": None, "created_at": time.time()}
+    conversations.append(item)
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    target = os.path.join(state_dir, "ui-conversations.json")
+    temporary = target + f".{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(conversations[-200:], f, ensure_ascii=False, indent=1)
+        os.replace(temporary, target)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+    return item
+
+def merge_ui_conversations(projects, state_dir):
+    additions = ui_conversation_store(state_dir)
+    if not additions:
+        return projects
+    target = next((p for p in projects if p.get("project_id") == "agent-bus"), None)
+    if target is None and projects:
+        target = projects[0]
+    if target is None:
+        target = {"project_id": "agent-bus", "title": "agent-bus (general)", "conversations": []}
+        projects.append(target)
+    current = target.setdefault("conversations", [])
+    ids = {c.get("conversation_id") if isinstance(c, dict) else c for c in current}
+    current.extend(item for item in additions if item["conversation_id"] not in ids)
+    return projects
+
+def rank_conversation_search(query, projects, events):
+    q = str(query or "").strip().casefold()
+    if not q:
+        return []
+    conversations, bodies = {}, {}
+    for project in projects or []:
+        for item in project.get("conversations") or []:
+            conv = item if isinstance(item, dict) else {"conversation_id": str(item), "title": str(item)}
+            if conv.get("conversation_id"):
+                conversations[conv["conversation_id"]] = conv
+    for event in events or []:
+        cid = event.get("conversation_id") or "general"
+        if cid in conversations:
+            bodies[cid] = bodies.get(cid, "") + "\n" + str(event.get("body") or event.get("final_text") or "")
+    results = []
+    for cid, conv in conversations.items():
+        title = str(conv.get("title") or cid)
+        low_id, low_title, body = cid.casefold(), title.casefold(), bodies.get(cid, "")
+        low_body, score, match, snippet = body.casefold(), 0, "", ""
+        if low_id == q: score, match = 1200, "ID"
+        elif low_id.startswith(q): score, match = 900, "ID"
+        elif q in low_id: score, match = 750, "ID"
+        elif low_title == q: score, match = 700, "title"
+        elif low_title.startswith(q): score, match = 600, "title"
+        elif any(word.startswith(q) for word in low_title.split()): score, match = 500, "title"
+        elif q in low_title: score, match = 400, "title"
+        elif q in low_body:
+            score, match = 100, "message"
+            at = low_body.index(q)
+            snippet = re.sub(r"\s+", " ", body[max(0, at - 55):at + len(q) + 90]).strip()
+        if score:
+            results.append({"conversation_id": cid, "title": title, "score": score,
+                            "match": match, "snippet": snippet})
+    return sorted(results, key=lambda item: (-item["score"], item["conversation_id"]))[:30]
+
 def capability_cards(cfg):
     """Machine-readable capability cards (loopback JSON + sidebar source)."""
     folders = sorted({e.get("folder_rel", ".")
@@ -270,16 +456,16 @@ def capability_cards(cfg):
 def tasks_summary(cfg):
     task_store = tsk.TaskStore(cfg["state_dir"])
     store = task_store.data
-    subs = store.get("subtasks", {})
-    tree = []
-    for s in subs.values():
-        tree.append({"id": s["id"], "parent_id": s.get("parent_id"),
-                     "title": s.get("title"), "status": s.get("status"),
-                     "job_id": s.get("job_id")})
-    return {"subtasks": tree, "approvals": list(store.get("approvals", {}).values()),
-            "assignments": store.get("assignments", [])[-10:],
-            "todos": task_store.list_todos(),
-            "bid_notices": store.get("bid_notices", [])[-10:]}
+    return {"subtasks": [task_status_summary(s.get("status")) for s in store.get("subtasks", {}).values()],
+            "approvals": [task_status_summary(a.get("state")) for a in store.get("approvals", {}).values()],
+            "assignments": [{"status_code": "assigned", "status": "Assigned",
+                             "rationale": "Assignment recorded; execution status is not verified."}
+                            for _ in store.get("assignments", [])[-10:]],
+            "todos": [task_status_summary("done" if todo.get("done") else "pending")
+                      for todo in task_store.list_todos()],
+            "bid_notices": [{"status_code": "notice_only", "status": "Notice only",
+                             "rationale": "Notice only; no automatic reassignment."}
+                            for _ in store.get("bid_notices", [])[-10:]]}
 
 
 MAX_EVENTS = 80
@@ -299,225 +485,7 @@ def cap_events(events):
     return out
 
 
-PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<title>agent-relay</title>
-<link rel="stylesheet" href="/vendor/katex.min.css">
-<style>
-/* Hallmark · app screen · genre: modern-minimal · shape: app screen · theme: utilitarian · contrast: pass · v2.0.0 */
-:root{--ink:#1a1a1a;--mut:#47514b;--line:#cfd6cc;--bg:#f7f6f1;--surface:#ffffff;--codebg:#101613;--codeink:#e8f0e9;--focus:#2563eb;--font:system-ui,sans-serif;--mono:ui-monospace,Consolas,monospace}
-html,body{overflow-x:clip}
-body{margin:0;font:15px/1.55 var(--font);background:var(--bg);color:var(--ink)}
-.wrap{display:flex;max-width:1180px;margin:0 auto}
-aside{flex:0 0 248px;padding:16px;border-right:1px solid var(--line)}
-main{flex:1;min-width:0;padding:16px}
-h1{font-size:17px;margin:0 0 4px;overflow-wrap:break-word;min-width:0}
-h2{font-size:13px;margin:18px 0 6px;font-weight:600}
-.src{font-size:12px;color:var(--mut)}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin:0 0 8px}
-.meta{font-size:12px;color:var(--mut);line-height:1.4}
-.who{display:block;margin-bottom:4px}
-.avatar{display:inline-flex;width:26px;height:26px;border-radius:50%;color:var(--surface);align-items:center;justify-content:center;font-weight:700;font-size:11px;vertical-align:middle;margin-right:6px}
-pre{background:var(--codebg);color:var(--codeink);border-radius:6px;padding:10px;overflow-x:auto}
-code{font-family:var(--mono);font-size:13px}
-.conv{padding:6px 0;border-bottom:1px solid var(--line)} .conv b{color:var(--ink);overflow-wrap:break-word}
-.person{display:flex;align-items:center;gap:6px;padding:4px 0;min-width:0}
-.person .meta{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-textarea{width:100%;min-height:44px;border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit;background:var(--surface);box-sizing:border-box}
-button,select{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:7px 12px;cursor:pointer;font:inherit}
-button{background:var(--ink);color:var(--surface);border-color:var(--ink)}
-button:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid var(--focus);outline-offset:1px}
-form{display:flex;flex-wrap:wrap;gap:8px;align-items:start;margin-top:12px}
-form textarea{flex:1 1 100%}
-label{font-size:13px;color:var(--mut);align-self:center}
-@media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
-</style></head><body>
-<div class="wrap">
-<aside><h1>agent-relay</h1><div class="src" id="src"></div><h2>Conversations</h2><div id="tree"></div>
-<h2>Identities</h2><div id="idents"></div><h2>Health</h2><div id="health"></div><h2>Tasks</h2><div id="tasks"></div><h2>Schedule</h2><div id="todos"></div>
-<form id="todoform"><input id="todotext" type="text" placeholder="Todo" aria-label="Todo text" style="width:100%">
-<input id="tododue" type="datetime-local" aria-label="Due">
-<button type="submit">Add</button></form></aside>
-<main><h1 id="ptitle">agent-bus</h1><div id="relaybanner" class="card" style="display:none;border-color:var(--ink)"></div><div id="thread"></div>
-<form id="compose"><label for="picker">From</label>
-<select id="picker"><option value="human:manto" selected>Man To</option>
-<option value="computer:manto">Man To, this computer</option></select>
-<label for="scope">Scope</label><select id="scope"><option value="conversation">Conversation</option>
-<option value="broadcast">Broadcast</option></select>
-<textarea id="text" aria-label="Message" placeholder="Message"></textarea>
-<button type="submit">Send</button><span class="meta" id="pingresult"></span></form></main></div>
-<script src="/vendor/markdown-it.min.js"></script>
-<script src="/vendor/purify.min.js"></script>
-<!-- KaTeX lazy-loaded on first math (see renderMd): saves 277KB parse on math-free views. -->
-<script>
-"use strict";
-function el(tag, cls, text){var e=document.createElement(tag); if(cls)e.className=cls; if(text!=null)e.textContent=text; return e;}
-var md = (window.markdownit) ? window.markdownit({html:false, linkify:true, breaks:true}) : null;
-var PURIFY_CFG = {ALLOWED_TAGS:["p","br","strong","em","code","pre","a","ul","ol","li","blockquote","h1","h2","h3","h4","table","thead","tbody","tr","th","td","hr"],
-  ALLOWED_ATTR:["href","title"], ADD_ATTR:["target"]};
-function renderPlain(container, src){
-  src.split("\\n").forEach(function(line){ if(line.trim()!=="") container.appendChild(el("p",null,line)); });
-}
-function renderMd(container, src){
-  // Escape-first pipeline: extract math, markdown escapes raw HTML (html:false),
-  // DOMPurify allowlist-sanitizes, KaTeX renders last into sanitized DOM.
-  // Any library missing/failing -> plain text. Fail closed, never innerHTML raw src.
-  if(!md || !window.DOMPurify){ renderPlain(container, src); return; }
-  var maths = [];
-  var work = src.replace(/\\$\\$([\\s\\S]+?)\\$\\$|\\$([^$\\n]+?)\\$/g, function(m, d, i){
-    maths.push({tex:(d!=null?d:i), display:d!=null}); return "\\u0001MATH"+(maths.length-1)+"\\u0001"; });
-  var clean = window.DOMPurify.sanitize(md.render(work), PURIFY_CFG);
-  if(!window.katex){
-    clean = clean.replace(/\\u0001MATH(\\d+)\\u0001/g, function(m2, idx){
-      return "$" + maths[Number(idx)].tex + "$"; });
-  }
-  container.innerHTML = clean;
-  container.querySelectorAll("a").forEach(function(a){ a.setAttribute("rel","noopener"); a.setAttribute("target","_blank"); });
-  if(!window.katex && maths.length && !window._katexLoading){
-    window._katexLoading = true;
-    var ks = document.createElement("script"); ks.src = "/vendor/katex.min.js";
-    ks.onload = function(){ if(window.pollNow) window.pollNow(); };
-    document.head.appendChild(ks);
-  }
-  if(window.katex){
-    // Replace ONLY placeholder text nodes (never innerHTML from textContent:
-    // that would un-escape escaped markup). KaTeX HTML goes in via a span 
-    // created for that purpose; surrounding text stays text nodes.
-    var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    var targets = [];
-    while(walker.nextNode()){ if(walker.currentNode.nodeValue.indexOf("\\u0001MATH")>=0) targets.push(walker.currentNode); }
-    targets.forEach(function(node){
-      var frag = document.createDocumentFragment();
-      node.nodeValue.split(/\\u0001MATH(\\d+)\\u0001/).forEach(function(part, i){
-        if(i%2===1){ var mm=maths[Number(part)]; var span=document.createElement("span");
-          try{ span.innerHTML=window.katex.renderToString(mm.tex,{displayMode:mm.display,throwOnError:false}); }
-          catch(e){ span.textContent=part; }
-          frag.appendChild(span); }
-        else if(part){ frag.appendChild(document.createTextNode(part)); } });
-      node.parentNode.replaceChild(frag, node); });
-  }
-}
-async function refresh(){
-  var st=await (await fetch("/api/state")).json();
-  document.getElementById("src").textContent=st.source;
-  var tree=document.getElementById("tree"); tree.textContent="";
-  st.projects.forEach(function(p){
-    (p.conversations||[]).forEach(function(c){ var d=el("div","conv");
-      d.appendChild(el("b",null,c.title||c.conversation_id));
-      if(c.conversation_id&&c.title!==c.conversation_id) d.appendChild(el("div","meta",c.conversation_id));
-      if(c.folder&&c.folder!==".") d.appendChild(el("div","meta",c.folder));
-      tree.appendChild(d); }); });
-  var idents=document.getElementById("idents"); idents.textContent="";
-  var byId0={}; st.identities.forEach(function(x){byId0[x.agent_id]=x;});
-  function depthOf(it){ var n=0, cur=it, guard=0; while(cur&&cur.parent_id&&byId0[cur.parent_id]&&guard++<8){ n++; cur=byId0[cur.parent_id]; } return n; }
-  st.identities.forEach(function(it){ var d=el("div","person");
-    d.style.paddingLeft=(depthOf(it)*14)+"px";
-    var a=el("span","avatar",it.symbol); a.style.background=it.color||"var(--mut)"; d.appendChild(a);
-    var mid=el("span"); mid.appendChild(el("span","meta",it.display_name));
-    var sub=[]; if(it.presence)sub.push(it.presence); if(it.harness)sub.push(it.harness);
-    if(it.device)sub.push(it.device); if(it.trust)sub.push(it.trust);
-    mid.appendChild(el("div","meta",sub.join(" ")));
-    if(it.last_seen) mid.appendChild(el("div","meta","seen "+it.last_seen));
-    mid.title=it.agent_id; d.appendChild(mid); idents.appendChild(d); });
-  var healthEl=document.getElementById("health"); healthEl.textContent="";
-  var hh=st.health||{};
-  function hline(t){ var d=el("div","meta",t); healthEl.appendChild(d); return d; }
-  if(hh.error){ hline("relay status unavailable"); }
-  else{
-    hline("relay v"+(hh.version||"?"));
-    (hh.daemons||[]).forEach(function(d){ hline(d.agent_id+" "+(d.machine||"")+" "+(d.fresh?"fresh":"stale")); });
-    var js=hh.jobs_by_state||{}; var parts=[];
-    Object.keys(js).sort().forEach(function(k){ parts.push(k+" "+js[k]); });
-    hline("jobs "+parts.join(" "));
-    hline("dead letters "+(hh.dead==null?"?":hh.dead));
-    var eg=hh.egress||{}; var pct=(eg.pct==null?0:eg.pct);
-    hline("egress "+pct+"% of "+(eg.budget_bytes||"?")+"B ("+(eg.level||"")+") warn 70% block 90%");
-    var meter=el("div"); meter.style.cssText="position:relative;height:8px;border:1px solid var(--line);border-radius:4px;margin:2px 0 6px;background:var(--surface)";
-    var fill=el("div"); fill.style.cssText="position:absolute;left:0;top:0;bottom:0;background:var(--mut);width:"+Math.min(100,pct)+"%";
-    meter.appendChild(fill);
-    [70,90].forEach(function(pctmark){ var tick=el("span"); tick.title=pctmark+"%";
-      tick.style.cssText="position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--ink);left:"+pctmark+"%"; meter.appendChild(tick); });
-    healthEl.appendChild(meter);
-    var caps=hh.caps||{};
-    if(caps.max_event_body) hline("caps event "+caps.max_event_body+" final "+(caps.max_final_text||"?"));
-  }
-  var banner=document.getElementById("relaybanner");
-  if(hh.error){ banner.textContent="Relay unreachable — showing local bus fallback. Daemon keeps retrying; work continues locally."; banner.style.display="block"; }
-  else { banner.style.display="none"; }
-  var tasksEl=document.getElementById("tasks"); tasksEl.textContent="";
-  var tk=st.tasks||{subtasks:[],approvals:[]};
-  (tk.subtasks||[]).forEach(function(s){
-    var d=el("div","conv"); d.appendChild(el("b",null,s.title||s.id));
-    d.appendChild(el("div","meta",s.id+" "+s.status+(s.parent_id?" parent "+s.parent_id:"")));
-    tasksEl.appendChild(d); });
-  (tk.approvals||[]).forEach(function(a){
-    var d=el("div","conv"); d.appendChild(el("b",null,a.job_id));
-    d.appendChild(el("div","meta",a.state+" "+(a.decided_by||""))); tasksEl.appendChild(d); });
-  var todosEl=document.getElementById("todos"); todosEl.textContent="";
-  (tk.todos||[]).forEach(function(t){
-    var d=el("div","conv");
-    var cb=document.createElement("input"); cb.type="checkbox"; cb.checked=!!t.done;
-    cb.addEventListener("change",function(){
-      fetch("/api/todo",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({action:"toggle",id:t.id,done:cb.checked,
-          author_id:document.getElementById("picker").value})}).then(function(){pollNow();}); });
-    d.appendChild(cb); d.appendChild(el("b",null,t.text));
-    var meta=(t.due_at?"due "+new Date(t.due_at*1000).toLocaleString():"")+(t.overdue?" OVERDUE":"");
-    if(meta) d.appendChild(el("div","meta",meta));
-    todosEl.appendChild(d); });
-  var th=document.getElementById("thread"); th.textContent="";
-  var byId={}; st.identities.forEach(function(x){byId[x.agent_id]=x;});
-  st.events.slice(-60).forEach(function(ev){ var card=el("div","card");
-    var it=byId[ev.author_id]; var av=el("span","avatar",it?it.symbol:"?"); av.style.background=it&&it.color?it.color:"var(--mut)";
-    var who=el("span","who"); who.appendChild(av);
-    who.appendChild(el("span","meta",(it?it.display_name:ev.author_id)+" "+ev.author_id+(it&&it.presence?" "+it.presence:"")+(ev.kind?" · "+ev.kind:""))); card.appendChild(who);
-    var txt=ev.body||ev.final_text||"";
-    var baton=null;
-    try{var p=JSON.parse(txt); if(p&&p.kind==="baton") baton=p; else if(p&&p.final_text) txt=p.final_text;}catch(e){}
-    var body=el("div");
-    if(baton){
-      body.appendChild(el("p",null,"BATON R"+baton.round+" "+(baton.from_agent||"")+" -> "+(baton.to_agent||"")));
-      var mk=(baton.markers||[]); if(mk.length) body.appendChild(el("p","meta",mk[mk.length-1]));
-      if(baton.summary) body.appendChild(el("p",null,baton.summary));
-      if(baton.next_step) body.appendChild(el("p","meta","next: "+baton.next_step));
-      card.appendChild(body); th.appendChild(card); return;
-    }
-    var full=txt, shown=txt.slice(0,6000);
-    renderMd(body, shown); card.appendChild(body);
-    if(full.length>6000){ var b=el("button",null,"Expand"); b.type="button";
-      b.addEventListener("click",function(){ body.textContent=""; renderMd(body, full); b.remove(); });
-      card.appendChild(b); }
-    th.appendChild(card); });
-  return st.events.length+":"+st.source+":"+(st.events[st.events.length-1]||{}).author_id+":"+(st.identities||[]).map(function(i){return i.agent_id+i.presence;}).join(",");
-}
-document.getElementById("compose").addEventListener("submit", async function(e){ e.preventDefault();
-  var body={author_id:document.getElementById("picker").value, scope:document.getElementById("scope").value,
-            text:document.getElementById("text").value};
-  var r=await (await fetch("/api/ping",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
-  document.getElementById("pingresult").textContent=r.ok?r.delivered_via||"sent":(r.error||"failed"); pollNow(); });
-document.getElementById("todoform").addEventListener("submit", async function(e){ e.preventDefault();
-  var txt=document.getElementById("todotext").value.trim(); if(!txt) return;
-  var dueRaw=document.getElementById("tododue").value;
-  var due=dueRaw?new Date(dueRaw).getTime()/1000:null;
-  await fetch("/api/todo",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({action:"add",text:txt,due_at:due,
-      author_id:document.getElementById("picker").value})});
-  document.getElementById("todotext").value=""; document.getElementById("tododue").value="";
-  pollNow(); });
-var pollTimer=null, idleTier=0, lastSig="";
-var TIERS=[3000,10000,30000,60000];
-function schedule(){ clearTimeout(pollTimer);
-  pollTimer=setTimeout(tick, document.hidden?5000:TIERS[idleTier]); }
-function tick(){ if(document.hidden){ schedule(); return; }
-  refresh().then(function(sig){
-    if(sig&&sig===lastSig){ idleTier=Math.min(idleTier+1,TIERS.length-1); }
-    else { idleTier=0; lastSig=sig||lastSig; }
-    schedule(); }).catch(function(){ idleTier=Math.min(idleTier+1,TIERS.length-1); schedule(); }); }
-function pollNow(){ idleTier=0; clearTimeout(pollTimer); tick(); }
-document.addEventListener("visibilitychange", function(){ if(!document.hidden) pollNow(); });
-tick();
-</script></body></html>"""
-
+PAGE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_page.html"), encoding="utf-8").read()
 
 class Handler(BaseHTTPRequestHandler):
     cfg = {}
@@ -528,8 +496,11 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(body)
 
@@ -556,11 +527,47 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _reject_untrusted_host(self):
+        host = self.headers.get("Host", "")
+        try:
+            if not re.fullmatch(r"(?i)(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", host):
+                raise ValueError("invalid or non-loopback host")
+            parsed = urllib.parse.urlsplit("//" + host)
+            hostname = (parsed.hostname or "").lower()
+            port = parsed.port  # Reject malformed/out-of-range ports.
+            if port is not None and not 1 <= port <= 65535:
+                raise ValueError("invalid port")
+            if parsed.username is not None or parsed.password is not None or hostname not in ("127.0.0.1", "localhost"):
+                raise ValueError("non-loopback host")
+        except ValueError:
+            self._json({"ok": False, "error": "loopback host required"}, 403)
+            return True
+        origin = self.headers.get("Origin")
+        if origin:
+            try:
+                parsed_origin = urllib.parse.urlsplit(origin)
+                _ = parsed_origin.port
+                if (parsed_origin.scheme != "http" or parsed_origin.username is not None or
+                    parsed_origin.password is not None or parsed_origin.hostname not in ("127.0.0.1", "localhost") or
+                    parsed_origin.path or parsed_origin.query or parsed_origin.fragment or
+                    parsed_origin.netloc.lower() != host.lower()):
+                    raise ValueError("cross-origin request")
+            except ValueError:
+                self._json({"ok": False, "error": "same-origin request required"}, 403)
+                return True
+        return False
     def do_GET(self):
+        if self._reject_untrusted_host():
+            return
         if self.path in ("/", "/index.html"):
             body = PAGE.encode()
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers(); self.wfile.write(body)
         elif self.path in ("/.well-known/agent-card.json", "/agent-card.json"):
             card_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-card.json")
             try:
@@ -575,7 +582,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "agent card unavailable"}, 404)
         elif self.path.startswith("/vendor/"):
             self._vendor(self.path[len("/vendor/"):].split("?")[0])
-        elif self.path.startswith("/api/state"):
+        elif urllib.parse.urlsplit(self.path).path == "/api/search":
+            source, projects, events = collect_state(self.cfg)
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("q", [""])[0]
+            self._json({"query": query, "results": rank_conversation_search(query, projects, events)})
+        elif urllib.parse.urlsplit(self.path).path == "/api/state":
             source, projects, events = collect_state(self.cfg)
             self._json({"source": source, "projects": projects, "events": cap_events(events),
                         "identities": identities_view(self.cfg),
@@ -658,13 +669,27 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True, "record": rec, "event": ev})
 
     def do_POST(self):
-        if self.path not in ("/api/ping", "/api/assign", "/api/bid-notice", "/api/approve", "/api/todo"):
+        if self._reject_untrusted_host():
+            return
+        if self.path not in ("/api/ping", "/api/conversations", "/api/assign", "/api/bid-notice", "/api/approve", "/api/todo"):
             return self._json({"ok": False, "error": "not found"}, 404)
-        n = int(self.headers.get("Content-Length", 0))
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if n < 0:
+                raise ValueError()
+        except ValueError:
+            return self._json({"ok": False, "error": "invalid content length"}, 400)
+        if n > 65536:
+            return self._json({"ok": False, "error": "request body too large"}, 413)
         try:
             req = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             return self._json({"ok": False, "error": "bad json"}, 400)
+        if not isinstance(req, dict):
+            return self._json({"ok": False, "error": "bad json"}, 400)
+        if self.path == "/api/conversations":
+            conversation = create_ui_conversation(self.cfg["state_dir"], req.get("title", ""))
+            return self._json({"ok": True, "conversation": conversation}, 201)
         if self.path in ("/api/assign", "/api/bid-notice", "/api/approve", "/api/todo"):
             return self._task_post(req)
         # Channel stamp: manual browser typing defaults human:manto; picker may
@@ -673,17 +698,32 @@ class Handler(BaseHTTPRequestHandler):
         if author not in ("human:manto", "computer:manto", "phone:manto"):
             return self._json({"ok": False, "error": f"channel cannot stamp author {author!r}"}, 403)
         scope = "broadcast" if req.get("scope") == "broadcast" else "conversation"
+        conversation_id = str(req.get("conversation_id") or self.cfg.get("general_conversation_id") or "general")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", conversation_id):
+            return self._json({"ok": False, "error": "invalid conversation_id"}, 400)
+        recipient = str(req.get("to") or "muse:cloud")
+        allowed_recipients = {"local:opencode:general", "muse:cloud", "Cue local", "Cue VM", "oracle-micro1 VM", "human:manto"}
+        if recipient not in allowed_recipients:
+            return self._json({"ok": False, "error": "unknown or unavailable recipient"}, 400)
         text = str(req.get("text") or "")[:4000]
         if not text.strip():
             return self._json({"ok": False, "error": "empty text"}, 400)
-        wire = f"[ui {scope} {author}] {text}"
+        message_id = uuid.uuid4().hex
+        wire = (f"[ui id={message_id} scope={scope} from={urllib.parse.quote(author, safe='')} "
+                f"to={urllib.parse.quote(recipient, safe='')} conversation={urllib.parse.quote(conversation_id, safe='')}] {text}")
         delivered = bus_ping(self.cfg, wire)
-        ev = {"author_id": author, "kind": "message", "conversation_id": "general",
-              "body": text, "scope": scope}
+        delivery_status = ("Local bus command accepted; recipient delivery and Cue wake unverified."
+                           if delivered else "Local echo only; bus receipt, recipient delivery, and Cue wake unverified.")
+        ev = {"author_id": author, "kind": "message", "conversation_id": conversation_id,
+              "to": recipient, "body": text, "scope": scope, "message_id": message_id,
+              "delivery_status": delivery_status}
         if not delivered:
             LOCAL_EVENTS.append(ev)
-        self._json({"ok": True, "delivered_via": "bus-loopback" if delivered else "local-echo",
-                    "author_id": author, "scope": scope})
+            del LOCAL_EVENTS[:-80]
+        self._json({"ok": True, "delivered_via": "local-bus" if delivered else "local-echo",
+                    "delivery_status": delivery_status, "message_id": message_id,
+                    "author_id": author, "scope": scope, "conversation_id": conversation_id,
+                    "to": recipient})
 
 
 def main():

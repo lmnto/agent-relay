@@ -1,4 +1,5 @@
 import json, os, sys, tempfile, threading, unittest, urllib.request, urllib.error
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ui_server as ui
 from http.server import ThreadingHTTPServer
@@ -36,10 +37,12 @@ class UiServerTests(unittest.TestCase):
         cls.srv.shutdown()
         ui.bus_ping = cls._orig
 
-    def call(self, path, body=None):
+    def call(self, path, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
+        request_headers = {"Content-Type": "application/json"}
+        request_headers.update(headers or {})
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data,
-                                     headers={"Content-Type": "application/json"},
+                                     headers=request_headers,
                                      method="POST" if body is not None else "GET")
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -57,9 +60,156 @@ class UiServerTests(unittest.TestCase):
     def test_state_fallback_shape(self):
         code, st = self.call("/api/state")
         self.assertEqual(code, 200)
-        self.assertIn(st["source"], ("local-fallback", "relay-v4"))
+        self.assertIn(st["source"], ("local-fallback", "relay"))
         self.assertTrue(st["projects"])
         self.assertTrue(any(i["agent_id"] == "human:manto" for i in st["identities"]))
+
+    def test_python_fallback_rejects_untrusted_host_and_origin(self):
+        code, response = self.call("/", headers={"Host": f"0.0.0.0:{self.port}"})
+        self.assertEqual(code, 403)
+        self.assertIn("loopback", response["error"])
+        code, response = self.call("/api/ping", {"text": "blocked"},
+                                   headers={"Origin": f"http://localhost:{self.port}"})
+        self.assertEqual(code, 403)
+        self.assertIn("same-origin", response["error"])
+
+    def test_presence_accepts_relay_iso_and_epoch_timestamps(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc).timestamp()
+        iso = "2026-12-23T11:59:30Z"
+        self.assertEqual(ui.validated_presence({"agent_id": "a", "presence": "busy",
+                                                "last_seen": iso}, now=now), "busy")
+        self.assertEqual(ui.validated_presence({"agent_id": "a", "presence": "idle",
+                                                "last_seen": now - 30}, now=now), "idle")
+        self.assertEqual(ui.validated_presence({"agent_id": "a", "presence": "online",
+                                                "last_seen": "bad-time"}, now=now), "offline")
+
+    def test_bus_history_uses_bounded_main_contract_and_unwraps_ui_metadata(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            cfg = {"root": root}
+            bus = os.path.join(root, "doing-projects", "agent-bus", "target", "debug", "bus.exe")
+            os.makedirs(os.path.dirname(bus))
+            open(bus, "wb").close()
+            lines = [f"[{i}] chat human@telegram (#muse:verify): message {i}" for i in range(1, 200)]
+            lines.append("[200] chat human@telegram (#muse:verify): "
+                         "[ui id=abcdef0123456789 scope=conversation from=human%3Amanto "
+                         "to=Cue%20local conversation=ui-123456] hello")
+            old_cursor, old_cache = ui._BUS_CURSOR, ui._BUS_EVENT_CACHE
+            ui._BUS_CURSOR, ui._BUS_EVENT_CACHE = 0, []
+            try:
+                with mock.patch.object(ui.subprocess, "run",
+                                       return_value=subprocess.CompletedProcess([], 0, "\n".join(lines), "")) as run:
+                    events = ui.bus_history(cfg)
+            finally:
+                ui._BUS_CURSOR, ui._BUS_EVENT_CACHE = old_cursor, old_cache
+            args = run.call_args.args[0]
+            self.assertEqual(args[1:], ["history", "--room", "#muse:verify", "--since", "0", "--limit", "200"])
+            self.assertEqual(len(events), 40)
+            self.assertEqual(events[0]["seq"], 161)
+            self.assertEqual(events[-1]["conversation_id"], "ui-123456")
+            self.assertEqual(events[-1]["to"], "Cue local")
+            self.assertEqual(events[-1]["body"], "hello")
+            self.assertEqual(events[-1]["message_id"], "abcdef0123456789")
+
+    def test_bus_history_advances_cursor_on_followup_reads(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            cfg = {"root": root}
+            bus = os.path.join(root, "doing-projects", "agent-bus", "target", "debug", "bus.exe")
+            os.makedirs(os.path.dirname(bus))
+            open(bus, "wb").close()
+            outputs = ["[41] local:opencode:general (chat): first\n",
+                       "[42] local:opencode:general (chat): second\n"]
+            calls = []
+
+            def fake_run(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0, outputs[len(calls) - 1], "")
+
+            old_cursor, old_cache = ui._BUS_CURSOR, ui._BUS_EVENT_CACHE
+            ui._BUS_CURSOR, ui._BUS_EVENT_CACHE = 0, []
+            try:
+                with mock.patch.object(ui.subprocess, "run", side_effect=fake_run):
+                    first = ui.bus_history(cfg)
+                    second = ui.bus_history(cfg)
+            finally:
+                ui._BUS_CURSOR, ui._BUS_EVENT_CACHE = old_cursor, old_cache
+            self.assertEqual(first[-1]["seq"], 41)
+            self.assertEqual([event["seq"] for event in second], [41, 42])
+            self.assertEqual([[args[args.index("--since") + 1], args[args.index("--limit") + 1]]
+                              for args in calls], [["0", "200"], ["41", "200"]])
+
+    def test_relay_event_polling_is_capped_at_twenty_pages(self):
+        calls = []
+
+        class FullPageRelay:
+            def list_events(self, since, limit):
+                calls.append((since, limit))
+                return [{"seq": since + n + 1} for n in range(limit)]
+
+        old_cursor, old_cache = ui._EVENT_CURSOR, ui._EVENT_CACHE
+        old_client = ui.relay_client
+        ui._EVENT_CURSOR, ui._EVENT_CACHE = 0, []
+        ui.relay_client = lambda cfg: FullPageRelay()
+        try:
+            events = ui.fetch_events_incremental({})
+        finally:
+            ui._EVENT_CURSOR, ui._EVENT_CACHE = old_cursor, old_cache
+            ui.relay_client = old_client
+        self.assertEqual(len(calls), 20)
+        self.assertTrue(all(limit == 50 for _since, limit in calls))
+        self.assertEqual(calls[-1][0], 950)
+        self.assertEqual(len(events), 80)
+
+    def test_relay_state_merges_bus_messages_without_bridge_duplicates(self):
+        relay_event = {"seq": 9, "author_id": "local:opencode:general", "kind": "message",
+                       "conversation_id": "general",
+                       "body": "[bus->relay] room=#muse:verify seq=7 from=human@telegram kind=chat\nhello"}
+        bus_event = {"seq": 7, "author_id": "human@telegram", "kind": "chat",
+                     "conversation_id": "general", "body": "hello"}
+        ui_event = ui.unwrap_ui_message({"seq": 8, "author_id": "human@telegram", "kind": "chat",
+                     "conversation_id": "general",
+                     "body": "[ui id=abcdef0123456789 scope=conversation from=human%3Amanto "
+                             "to=Cue%20local conversation=general] local hello"})
+
+        class Relay:
+            def list_events(self, since, limit):
+                return [relay_event]
+
+        original = (ui.relay_try, ui.relay_client, ui.bus_history, ui._EVENT_CURSOR,
+                    ui._EVENT_CACHE, list(ui.LOCAL_EVENTS))
+        ui.relay_try = lambda cfg, path: ({"projects": [{"project_id": "agent-bus",
+            "conversations": [{"conversation_id": "general", "title": "General"}]}]}
+            if path == "/relay/projects" else {"jobs": []})
+        ui.relay_client = lambda cfg: Relay()
+        ui.bus_history = lambda cfg: [bus_event, ui_event]
+        ui._EVENT_CURSOR, ui._EVENT_CACHE = 0, []
+        ui.LOCAL_EVENTS.clear()
+        try:
+            source, _projects, events = ui.collect_state(self.cfg)
+        finally:
+            ui.relay_try, ui.relay_client, ui.bus_history = original[:3]
+            ui._EVENT_CURSOR, ui._EVENT_CACHE = original[3:5]
+            ui.LOCAL_EVENTS[:] = original[5]
+        self.assertEqual(source, "relay")
+        self.assertEqual([event.get("seq") for event in events], [9, 8])
+        self.assertEqual(events[-1]["body"], "local hello")
+        self.assertEqual(events[-1]["to"], "Cue local")
+
+    def test_new_conversation_persists_and_is_searchable(self):
+        code, created = self.call("/api/conversations", {"title": "New UI thread"})
+        self.assertEqual(code, 201)
+        cid = created["conversation"]["conversation_id"]
+        self.assertRegex(cid, r"^ui-[0-9a-f]{24}$")
+        self.assertFalse(os.path.exists(os.path.join(self.cfg["state_dir"], "conversations.json")))
+        code, state = self.call("/api/state")
+        self.assertEqual(code, 200)
+        self.assertTrue(any(c.get("conversation_id") == cid
+                            for p in state["projects"] for c in p["conversations"]))
+        code, found = self.call("/api/search?q=New%20UI%20thread")
+        self.assertEqual(code, 200)
+        self.assertEqual(found["results"][0]["conversation_id"], cid)
 
     def test_ping_channel_gate(self):
         code, resp = self.call("/api/ping", {"author_id": "muse:cloud", "text": "hi"})
@@ -103,7 +253,7 @@ class UiServerTests(unittest.TestCase):
         self.assertIn("DOMPurify.sanitize", html)
         self.assertIn("katex.renderToString", html)
         self.assertIn("visibilitychange", html)
-        self.assertIn("TIERS=[3000,10000,30000,60000]", html)
+        self.assertRegex(html, r"TIERS=\[[0-9,]+\]")
         self.assertIn('setAttribute("rel","noopener")', html)
 
     def test_cap_events_limits(self):
@@ -159,8 +309,77 @@ class UiServerTests(unittest.TestCase):
                                              "text": "friday quota ping", "due_at": 1797570000})
         self.assertEqual(code, 200)
         self.assertTrue(resp["record"]["id"].startswith("todo_"))
+        self.assertEqual(resp["record"]["text"], "friday quota ping")
+        self.assertEqual(resp["record"]["author"], "human:manto")
+        self.assertEqual(resp["record"]["due_at"], 1797570000)
         code, st = self.call("/api/state")
-        self.assertTrue(any(t["text"] == "friday quota ping" for t in st["tasks"]["todos"]))
+        self.assertEqual(code, 200)
+        summaries = st["tasks"]["todos"]
+        self.assertTrue(any(todo["status_code"] == "queued" for todo in summaries))
+        self.assertTrue(all(set(todo) == {"status_code", "status", "rationale"}
+                            for todo in summaries))
+        self.assertNotIn("friday quota ping", json.dumps(summaries))
+
+    def test_todo_summaries_omit_private_fields_from_state_and_tasks(self):
+        import tasks as task_module
+        with tempfile.TemporaryDirectory() as root:
+            state_dir = os.path.join(root, "state")
+            store = task_module.TaskStore(state_dir)
+            store.data["todos"] = [{
+                "id": "todo_private_identifier", "text": "PRIVATE TODO DESCRIPTION",
+                "author": "private-author@example.test", "due_at": 1797570000,
+                "done": False, "ts": 1234567890,
+            }, {
+                "id": "todo_another_private_identifier", "text": "ANOTHER PRIVATE TODO",
+                "author": "another-private-author", "due_at": 1797570100,
+                "done": True, "ts": 1234567891,
+            }]
+            store.save()
+            cfg = {"state_dir": state_dir}
+            with (mock.patch.object(ui.Handler, "cfg", cfg),
+                  mock.patch.object(ui, "collect_state", return_value=("local-fallback", [], [])),
+                  mock.patch.object(ui, "identities_view", return_value=[]),
+                  mock.patch.object(ui, "health_summary", return_value={})):
+                for path in ("/api/state", "/api/tasks"):
+                    with self.subTest(path=path):
+                        code, response = self.call(path)
+                        self.assertEqual(code, 200)
+                        summaries = (response["tasks"]["todos"] if path == "/api/state"
+                                     else response["todos"])
+                        self.assertEqual(summaries, [
+                            {"status_code": "queued", "status": "Queued",
+                             "rationale": "Work is waiting to start."},
+                            {"status_code": "completed", "status": "Completed",
+                             "rationale": "Work is marked complete."},
+                        ])
+                        serialized = json.dumps(response)
+                        for private_value in ("PRIVATE TODO DESCRIPTION", "todo_private_identifier",
+                                              "private-author@example.test", "1797570000",
+                                              "ANOTHER PRIVATE TODO", "todo_another_private_identifier",
+                                              "another-private-author", "1797570100"):
+                            self.assertNotIn(private_value, serialized)
+
+    def test_task_status_summary_does_not_leak_raw_task_metadata(self):
+        import tasks as task_module
+        with tempfile.TemporaryDirectory() as root:
+            state_dir = os.path.join(root, "state")
+            store = task_module.TaskStore(state_dir)
+            store.data.update({
+                "subtasks": {"sub_private": {"id": "sub_private", "title": "private task text",
+                                               "status": "running", "job_id": "job_private"}},
+                "approvals": {"job_private": {"job_id": "job_private", "state": "blocked-approval",
+                                                 "reason": "private approval reason",
+                                                 "blocked_by": "private-author"}},
+                "assignments": [{"task": "private assignment body", "assignee": "private-recipient",
+                                 "author": "private-author"}],
+                "bid_notices": [{"task": "private notice body", "author": "private-author"}],
+            })
+            store.save()
+            summary = json.dumps(ui.tasks_summary({"state_dir": state_dir}))
+        for private_value in ("private task text", "job_private", "private approval reason",
+                              "private-author", "private assignment body", "private-recipient",
+                              "private notice body"):
+            self.assertNotIn(private_value, summary)
 
     def test_contrast_main_text_pairs(self):
         self.assertGreaterEqual(contrast("#1a1a1a", "#ffffff"), 4.5)

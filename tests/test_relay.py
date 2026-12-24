@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.request
 import urllib.error
 
@@ -211,9 +212,70 @@ class RelayTest(unittest.TestCase):
             self.assertIn(aid, ids)
         self.assertEqual(ids["human:manto"]["symbol"], "MT")
         self.assertEqual(ids["human:manto"]["trust"], "owner")
-        self.assertEqual(ids["vm:perihel"]["presence"], "online")
+        self.assertEqual(ids["vm:perihel"]["presence"], "offline")
+        self.assertIsNone(ids["vm:perihel"]["last_seen"])
         self.assertEqual(ids["muse:cloud"]["avatar"]["seed"], "muse:cloud")
         self.assertIn("relay", ids["vm:perihel"]["capabilities"])
+
+    def test_active_presence_without_heartbeat_is_offline(self):
+        with mock.patch.object(relay_mod, "now", return_value=1_800_000_000.0):
+            self.relay.upsert_identity({
+                "agent_id": "local:presence:missing",
+                "display_name": "Missing heartbeat",
+                "presence": "online",
+            })
+            ident = self.relay.get_identity("local:presence:missing")
+        self.assertEqual(ident["presence"], "offline")
+        self.assertIsNone(ident["last_seen"])
+
+    def test_identity_migration_does_not_trust_seed_timestamp(self):
+        path = os.path.join(self.tmp.name, "legacy-identities.db")
+        stamp = time.time()
+        with sqlite3.connect(path) as conn:
+            conn.execute("""CREATE TABLE identities (
+                agent_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                kind TEXT NOT NULL, symbol TEXT NOT NULL,
+                avatar_seed TEXT NOT NULL, color TEXT NOT NULL, parent_id TEXT,
+                harness TEXT, device TEXT, trust TEXT NOT NULL DEFAULT 'peer',
+                capabilities_json TEXT NOT NULL DEFAULT '[]',
+                presence TEXT NOT NULL DEFAULT 'offline', last_seen REAL,
+                created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+            conn.execute("""INSERT INTO identities
+                (agent_id, display_name, kind, symbol, avatar_seed, color,
+                 trust, capabilities_json, presence, last_seen, created_at,
+                 updated_at)
+                VALUES ('vm:perihel', 'Perihel', 'service', 'PH',
+                        'vm:perihel', '#d97706', 'service', '[]', 'online',
+                        ?, ?, ?)""", (stamp, stamp, stamp))
+        migrated = relay_mod.Relay(path).get_identity("vm:perihel")
+        self.assertEqual(migrated["presence"], "offline")
+        self.assertIsNone(migrated["last_seen"])
+
+    def test_active_presence_requires_a_fresh_heartbeat(self):
+        epoch = 1_800_000_000.0
+        states = ("online", "busy", "idle")
+        with mock.patch.object(relay_mod, "now", return_value=epoch):
+            for state in states:
+                self.relay.upsert_identity({
+                    "agent_id": f"local:presence:{state}",
+                    "display_name": state,
+                    "presence": state,
+                }, heartbeat_at=epoch)
+        boundary = epoch + relay_mod.HEARTBEAT_FRESH_SECONDS
+        with mock.patch.object(relay_mod, "now", return_value=boundary):
+            at_boundary = {
+                ident["agent_id"]: ident["presence"]
+                for ident in self.relay.list_identities()
+            }
+        for state in states:
+            self.assertEqual(at_boundary[f"local:presence:{state}"], state)
+        with mock.patch.object(relay_mod, "now", return_value=boundary + 0.001):
+            after_expiry = {
+                ident["agent_id"]: ident["presence"]
+                for ident in self.relay.list_identities()
+            }
+        for state in states:
+            self.assertEqual(after_expiry[f"local:presence:{state}"], "offline")
 
     def test_heartbeat_upserts_local_identities_and_presence(self):
         code, _ = self.relay.make_pairing_code(30)
