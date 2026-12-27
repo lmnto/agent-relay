@@ -4,7 +4,8 @@
 Same command surface and envelope as the cloud tool (send --via
 mailbox|telegram|room|auto, mail/tg/room/auto/chat, summary, result,
 watch, check, go, ping-local, vm-proof, jobs, job, status, repair,
-pair-code). VM-only constants are adapted to Windows equivalents:
+pair-code), plus the local `join` command. VM-only constants are adapted to
+Windows equivalents:
 - admin token: %AGENT_BUS_ADMIN_TOKEN% or ~/.agent-bus/worker-admin.token,
   else the local daemon token (job creation then returns the server's
   exact 401 admin token required - surfaced honestly, never hidden)
@@ -438,6 +439,15 @@ def cmd_result(args):
     return 0
 
 
+def cmd_join(args):
+    sys.path.insert(0, os.path.join(REPO, "local"))
+    import agent_bus_join
+    code, lines = agent_bus_join.run_join(dry_run=args.dry_run)
+    for line in lines:
+        print(line)
+    return code
+
+
 def cmd_summary(args):
     st = status()
     ws = st["worker_status"]
@@ -668,6 +678,10 @@ def main():
     parser = argparse.ArgumentParser(prog="agent-bus")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    p = sub.add_parser("join", help="idempotently start and verify the authorized Sandbox relay services")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the plan without accessing services, files, or network endpoints")
+
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
     sub.add_parser("repair")
@@ -743,6 +757,8 @@ def main():
     p.add_argument("--show", action="store_true")
 
     args = parser.parse_args()
+    if args.cmd == "join":
+        return cmd_join(args)
     if args.cmd == "status":
         st = status()
         print(json.dumps(st, indent=2) if args.json else "", end="")

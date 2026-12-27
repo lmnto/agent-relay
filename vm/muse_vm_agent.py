@@ -24,10 +24,12 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime, timezone
 
 AGENT_ID = "muse:vm:opencode"
 MACHINE = "muse-vm"
@@ -63,6 +65,7 @@ RATE_LIMIT_MARKERS = (
     "resource_exhausted",
     "resource exhausted",
 )
+SILENT_TEST_TITLE = "SILENT-TEST-PONG hostname UTC"
 _MARKER_KV_RE = re.compile(r"marker\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9_-]*)", re.I)
 _MARKER_TOKEN_RE = re.compile(r"\b([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\b")
 
@@ -201,6 +204,34 @@ def extract_marker(text):
         return m.group(1)
     m = _MARKER_TOKEN_RE.search(str(text))
     return m.group(1) if m else None
+
+
+def parse_claimed_task(job):
+    """Use only the title-matching first instruction line, never envelope metadata."""
+    if not isinstance(job, dict):
+        raise ValueError("claimed job envelope is invalid")
+    title = job.get("title")
+    instruction = job.get("instruction")
+    if not isinstance(title, str) or not title.strip() or len(title) > 200:
+        raise ValueError("claimed job title is missing or exceeds 200 characters")
+    if "\n" in title or "\r" in title:
+        raise ValueError("claimed job title must be a single line")
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError("claimed job instruction is missing")
+    first_line = instruction.splitlines()[0].strip()
+    expected_title = title.strip()
+    job_type = job.get("type")
+    accepted_headers = {expected_title}
+    if isinstance(job_type, str) and job_type.strip():
+        accepted_headers.add(f"[{job_type.strip()}] {expected_title}")
+    if first_line not in accepted_headers:
+        raise ValueError("claimed job title does not match the first instruction line")
+    # The relay envelope appends metadata and generic rules after the task line.
+    # Those fields are not task instructions and must never reach the harness.
+    task = expected_title
+    if len(task) > INSTRUCTION_CAP:
+        raise ValueError("claimed job task line exceeds the instruction limit")
+    return title.strip(), task
 
 
 def backoff_seconds(consecutive_errors):
@@ -402,7 +433,11 @@ class MuseVmAgent:
     create_event = post_event
 
     def _post_output_event(self, job, output_text):
-        marker = extract_marker(job.get("instruction") or "")
+        try:
+            _title, task = parse_claimed_task(job)
+        except ValueError:
+            task = ""
+        marker = extract_marker(task)
         text = output_text or ""
         if marker:
             body = f"{marker}\n{text}"
@@ -418,9 +453,35 @@ class MuseVmAgent:
         Rotates to the next free model only on an exact rate/limit
         error text. Never uses a non-free model.
         """
-        instruction = str(job.get("instruction") or "")[:INSTRUCTION_CAP]
-        title = str(job.get("title") or "muse-vm job").strip()[:200] \
-            or "muse-vm job"
+        try:
+            title, instruction = parse_claimed_task(job)
+        except ValueError as exc:
+            return {
+                "status": "input_required",
+                "final_text": "",
+                "exact_error": f"job envelope blocked: {exc}"[:EXACT_ERROR_CAP],
+                "model": None,
+                "next_step": "resubmit with the task title as the first instruction line",
+            }
+        if instruction == SILENT_TEST_TITLE:
+            if (job.get("allow_write") is not False
+                    or job.get("allow_network") is not False
+                    or job.get("type") not in ("task", "question", "local_check")):
+                return {
+                    "status": "input_required",
+                    "final_text": "",
+                    "exact_error": "silent proof requires type=task/question/local_check, allow_write=false and allow_network=false",
+                    "model": None,
+                    "next_step": "resubmit with explicit bounded read-only scope",
+                }
+            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            return {
+                "status": "done",
+                "final_text": f"SILENT-TEST-PONG hostname={socket.gethostname()} UTC={stamp}",
+                "exact_error": None,
+                "model": "local-read-only-proof",
+                "next_step": None,
+            }
         exe = self._opencode_bin or opencode_bin()
         runner = self._runner or subprocess.run
         models = rotation_models()
