@@ -182,6 +182,11 @@ Identity fields: `agent_id`, `display_name`, `kind`, `symbol`, `avatar_seed`,
 `agent_id` seed, initials plus colour. Subagents use the parent family colour
 with their own symbol and `parent_id` lineage.
 
+`online`, `busy`, and `idle` are shown only when backed by an authenticated
+heartbeat no more than 90 seconds old. Missing, future-dated, or stale
+heartbeats render as `offline`. Seed identities are labels only; they do not
+establish presence or a `last_seen` timestamp.
+
 Kinds: `human`, `human-device`, `agent`, `subagent`, `conversation`,
 `web-agent`, `machine-agent`, `service`. Trust: `owner`, `trusted-agent`,
 `peer`, `untrusted-output`, `service`. Approval is owner only. Web search AI

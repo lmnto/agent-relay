@@ -12,6 +12,17 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(seeds["web:search-ai"]["trust"], "untrusted-output")
         self.assertEqual(seeds["phone:manto"]["parent_id"], "human:manto")
 
+    def test_seeded_labels_never_claim_online_presence(self):
+        seeds = {i["agent_id"]: i
+                 for i in idm.seed_identities("ses_x", "General chat")}
+        self.assertEqual(seeds["human:manto"]["presence"], "offline")
+        self.assertEqual(seeds["local:opencode:general"]["presence"], "offline")
+        self.assertEqual(seeds["local:opencode:general-chat"]["presence"],
+                         "offline")
+        self.assertEqual(seeds["vm:perihel"]["presence"], "offline")
+        self.assertTrue(all(identity["last_seen"] is None
+                            for identity in seeds.values()))
+
     def test_avatar_deterministic_and_subagent_family_color(self):
         a = idm.color_for("muse:cloud")
         self.assertEqual(a, idm.color_for("muse:cloud"))

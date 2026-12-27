@@ -11,7 +11,7 @@ trusted-agent, never human:* or muse:*.
 Avatar: deterministic from agent_id seed. Initials + colour now;
 subagents inherit the parent family colour with their own symbol.
 """
-import hashlib, time
+import hashlib
 
 PALETTE = ["#2563eb", "#059669", "#7c3aed", "#db2777", "#ea580c",
            "#0891b2", "#65a30d", "#9333ea", "#0f766e", "#b45309"]
@@ -42,7 +42,7 @@ def make_identity(agent_id, display_name, kind, trust, parent_id=None,
         "avatar": {"type": "initials", "seed": agent_id, "color": color},
         "parent_id": parent_id, "harness": harness, "device": device,
         "trust": trust, "capabilities": list(capabilities),
-        "presence": presence, "last_seen": time.time(),
+        "presence": presence, "last_seen": None,
     }
 
 
@@ -53,7 +53,7 @@ def seed_identities(general_session_id="", general_title="", general_folder=".")
         make_identity("human:manto", "Man To", "human", "owner",
                       harness="browser", device="windows-a",
                       capabilities=["approve", "type", "route"], symbol="MT",
-                      presence="online"),
+                      presence="offline"),
         make_identity("phone:manto", "Man To (phone)", "human-device", "owner",
                       parent_id="human:manto", symbol="MT", family_color="#2563eb"),
         make_identity("computer:manto", "Man To (computer)", "human-device", "owner",
@@ -64,7 +64,7 @@ def seed_identities(general_session_id="", general_title="", general_folder=".")
         make_identity("local:opencode:general", "OpenCode general", "agent",
                       "trusted-agent", harness="opencode", device="windows-a",
                       capabilities=["local-work", "route"], symbol="OC",
-                      presence="online" if general_session_id else "offline"),
+                      presence="offline"),
         make_identity("vm:perihel", "Perihel relay", "service", "service",
                       harness="relay", device="cloud", symbol="VP",
                       capabilities=["relay", "queue"]),
@@ -76,7 +76,12 @@ def seed_identities(general_session_id="", general_title="", general_folder=".")
             "local:opencode:general-chat", general_title or "OpenCode general chat",
             "conversation", "trusted-agent", parent_id="local:opencode:general",
             harness="opencode", device="windows-a", symbol="OC",
-            family_color=color_for("local:opencode:general"), presence="busy"))
+            family_color=color_for("local:opencode:general"), presence="offline"))
+    # Seeds are identity metadata only. Runtime presence is set by authenticated
+    # heartbeats; seed labels and their creation time never imply liveness.
+    for seed in seeds:
+        seed["presence"] = "offline"
+        seed["last_seen"] = None
     return seeds
 
 
