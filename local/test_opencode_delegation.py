@@ -214,6 +214,51 @@ class OpenCodeDelegationTests(unittest.TestCase):
                 self.assertEqual(replay["state"], "pending")
                 self.assertFalse(any(method == "POST" for method, _path in requests))
 
+    def test_exact_pending_round2_job_is_reused_by_id_without_post(self):
+        spec = delegate.handoff_spec(SOURCE_ID, 2)
+        pending = {**spec, "state": "pending", "status": "pending", "seq": 42}
+        requests = []
+
+        def mailbox(method, path, payload=None):
+            requests.append((method, path))
+            if method == "GET" and path == "/relay/jobs/" + spec["job_id"]:
+                return 200, {"job": pending}
+            if method == "POST":
+                raise AssertionError("exact pending handoff must not create a job")
+            raise AssertionError("exact pending handoff must not scan or mutate the mailbox")
+
+        with patch.object(delegate, "_mailbox_request", side_effect=mailbox):
+            found = delegate.create_or_reuse_handoff(SOURCE_ID, 2)
+
+        self.assertEqual(found["job_id"], spec["job_id"])
+        self.assertEqual(found["state"], "pending")
+        self.assertEqual(requests, [("GET", "/relay/jobs/" + spec["job_id"])])
+
+    def test_missing_handoff_reports_admin_only_blocker_without_posting(self):
+        spec = delegate.handoff_spec(SOURCE_ID, 2)
+        requests = []
+
+        def mailbox(method, path, payload=None):
+            requests.append((method, path))
+            if method == "GET" and path == "/relay/jobs/" + spec["job_id"]:
+                return 404, {}
+            if method == "GET" and path == "/relay/jobs?project_id=agent-bus&limit=200":
+                return 200, {"jobs": [], "count": 0}
+            if method == "POST":
+                raise AssertionError("daemon must not POST a replacement job")
+            raise AssertionError("fixture received an unexpected mailbox request")
+
+        with patch.object(delegate, "_mailbox_request", side_effect=mailbox):
+            with self.assertRaises(delegate.DelegationBlocker) as caught:
+                delegate.create_or_reuse_handoff(SOURCE_ID, 2)
+
+        self.assertIn("admin-only", str(caught.exception))
+        self.assertIn("cannot create a replacement job", str(caught.exception))
+        self.assertEqual(requests, [
+            ("GET", "/relay/jobs/" + spec["job_id"]),
+            ("GET", "/relay/jobs?project_id=agent-bus&limit=200"),
+        ])
+
     def test_delegation_receipts_persist_semantic_handoff_job_ids(self):
         state, posted = {"rounds": {}}, []
 

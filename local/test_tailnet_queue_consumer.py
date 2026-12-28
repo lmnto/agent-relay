@@ -159,6 +159,33 @@ class QueueConsumerGenericTests(unittest.TestCase):
                 self.assertEqual(q.poll_handoff_results_once(force=True), [])
                 self.assertEqual(len(posted), 1)
 
+    def test_nonterminal_handoffs_are_skipped_until_a_result_exists(self):
+        for status in ("pending", "claimed", "admitted", "working"):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                source_id = "in:" + "c" * 32
+                spec = delegate.handoff_spec(source_id, 2)
+                job = {**spec, "state": status, "status": status, "result": None}
+                state = {
+                    "rounds": {delegate.round_state_key(source_id, 2): {
+                        "event_id": source_id, "round": 2, "job_id": spec["job_id"]}},
+                    "result_notices": {},
+                }
+                q = object.__new__(consumer.QueueConsumer)
+                q.state = state
+                q.state_path = Path(tmp) / "state.json"
+                q.result_poll_seconds = 30.0
+                q._last_result_poll = 0.0
+                looked_up, posted = [], []
+                q._lookup_handoff_job = lambda job_id: looked_up.append(job_id) or job
+                q._post_round_reply = posted.append
+
+                receipts = q.poll_handoff_results_once(force=True)
+
+                self.assertEqual(receipts, [])
+                self.assertEqual(looked_up, [spec["job_id"]])
+                self.assertEqual(posted, [])
+                self.assertEqual(state["result_notices"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

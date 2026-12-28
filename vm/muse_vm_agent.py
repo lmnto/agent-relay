@@ -66,6 +66,12 @@ RATE_LIMIT_MARKERS = (
     "resource exhausted",
 )
 SILENT_TEST_TITLE = "SILENT-TEST-PONG hostname UTC"
+SILENT_PROOF_JOB_ID = "20261228-090434-muse-silent-test-20261228-read-only-h-f630"
+SILENT_PROOF_TITLE = (
+    "SILENT-TEST-20261228 read only hostname and UTC time. Reply "
+    "SILENT-TEST-PONG plus hostname and UTC time. No writes, no network, "
+    "no external actions. allow_write=false allow_network=false."
+)
 _MARKER_KV_RE = re.compile(r"marker\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9_-]*)", re.I)
 _MARKER_TOKEN_RE = re.compile(r"\b([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\b")
 
@@ -206,8 +212,18 @@ def extract_marker(text):
     return m.group(1) if m else None
 
 
+_ENVELOPE_FOOTER_RE = re.compile(
+    r"^Envelope id=[A-Za-z0-9_-]{1,128}; rules and evidence metadata follow\.$"
+)
+_WORKER_ENVELOPE_FOOTER_RE = re.compile(
+    r"^Envelope id=[A-Za-z0-9_-]{1,128} "
+    r"to=[A-Za-z0-9:_-]{1,128} via=mailbox port=worker-mailbox "
+    r"mode=current folder=(?:\.|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$"
+)
+
+
 def parse_claimed_task(job):
-    """Use only the title-matching first instruction line, never envelope metadata."""
+    """Keep task text; remove only the exact recognized envelope footer and its metadata."""
     if not isinstance(job, dict):
         raise ValueError("claimed job envelope is invalid")
     title = job.get("title")
@@ -218,7 +234,8 @@ def parse_claimed_task(job):
         raise ValueError("claimed job title must be a single line")
     if not isinstance(instruction, str) or not instruction.strip():
         raise ValueError("claimed job instruction is missing")
-    first_line = instruction.splitlines()[0].strip()
+    lines = instruction.splitlines()
+    first_line = lines[0].strip()
     expected_title = title.strip()
     job_type = job.get("type")
     accepted_headers = {expected_title}
@@ -226,12 +243,34 @@ def parse_claimed_task(job):
         accepted_headers.add(f"[{job_type.strip()}] {expected_title}")
     if first_line not in accepted_headers:
         raise ValueError("claimed job title does not match the first instruction line")
-    # The relay envelope appends metadata and generic rules after the task line.
-    # Those fields are not task instructions and must never reach the harness.
-    task = expected_title
+    # Only this exact, blank-line-delimited footer signature starts envelope
+    # metadata. Similar-looking user task lines remain part of the prompt.
+    footer_at = next((i for i in range(2, len(lines))
+                      if not lines[i - 1].strip()
+                      and any(pattern.fullmatch(lines[i].strip())
+                              for pattern in (_ENVELOPE_FOOTER_RE,
+                                              _WORKER_ENVELOPE_FOOTER_RE))), None)
+    task_lines = lines[:footer_at] if footer_at is not None else lines
+    task = "\n".join(task_lines).strip()
     if len(task) > INSTRUCTION_CAP:
-        raise ValueError("claimed job task line exceeds the instruction limit")
+        task = task[:INSTRUCTION_CAP]
     return title.strip(), task
+
+
+def _is_exact_silent_proof(job, title, instruction):
+    return (
+        isinstance(job, dict)
+        and job.get("job_id") == SILENT_PROOF_JOB_ID
+        and job.get("project_id") == "agent-bus"
+        and job.get("folder") == "."
+        and job.get("assignee_id") == "muse:vm:cue-whatsapp"
+        and job.get("type") == "task"
+        and job.get("title") == SILENT_PROOF_TITLE == title
+        and instruction == "[task] " + SILENT_PROOF_TITLE
+        and job.get("allow_write") is False
+        and job.get("allow_network") is False
+        and job.get("approval_required") is False
+    )
 
 
 def backoff_seconds(consecutive_errors):
@@ -463,16 +502,14 @@ class MuseVmAgent:
                 "model": None,
                 "next_step": "resubmit with the task title as the first instruction line",
             }
-        if instruction == SILENT_TEST_TITLE:
-            if (job.get("allow_write") is not False
-                    or job.get("allow_network") is not False
-                    or job.get("type") not in ("task", "question", "local_check")):
+        if title.startswith("SILENT-TEST-"):
+            if not _is_exact_silent_proof(job, title, instruction):
                 return {
                     "status": "input_required",
                     "final_text": "",
-                    "exact_error": "silent proof requires type=task/question/local_check, allow_write=false and allow_network=false",
+                    "exact_error": "silent proof requires the exact authorized f630 task, assignee, folder, approval status, and read-only/no-network scope",
                     "model": None,
-                    "next_step": "resubmit with explicit bounded read-only scope",
+                    "next_step": "resubmit only the exact authorized bounded proof task",
                 }
             stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             return {

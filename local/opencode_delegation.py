@@ -402,6 +402,11 @@ def poll_handoff_results(state: dict[str, Any],
         job = lookup_job(job_id)
         if job is None:
             continue
+        # A pending/claimed/admitted handoff has no result envelope yet. Keep
+        # polling it later instead of turning ordinary in-progress work into
+        # a consumer poll_error.
+        if job.get("state") not in ("done", "input_required"):
+            continue
         for source_id, round_number in sources:
             reply = build_result_reply(source_id, round_number, job)
             message_id = reply["message_id"]
@@ -453,12 +458,10 @@ def create_or_reuse_handoff(source_event_id: str, round_number: int) -> dict[str
         job = matches[0]
         _check_semantic_handoff(job, spec)
         return job
-    status, data = _mailbox_request("POST", "/relay/jobs", spec)
-    if status not in (200, 201):
-        raise DelegationBlocker(f"mailbox job creation failed (HTTP {status})")
-    job = data.get("job", data)
-    _check_handoff(job, spec)
-    return job
+    raise DelegationBlocker(
+        "no exact or semantic existing handoff matched; Worker POST /relay/jobs "
+        "is admin-only, so the daemon credential cannot create a replacement job"
+    )
 
 
 def run_round(round_number: int, event: dict[str, Any], opener: Any) -> str | dict[str, Any]:
