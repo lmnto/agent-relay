@@ -1,0 +1,26 @@
+[Unit]
+Description=Cue tailnet queue consumer (fixed event allowlist)
+After=network-online.target tailscaled.service manus-agent-bus-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/workspace/agent-relay
+ExecStart=/usr/bin/python3 /workspace/agent-relay/local/tailnet_queue_consumer.py
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/home/ubuntu/.local/state/manus-agent-bus-daemon/cue-wake-consumer
+
+[Install]
+WantedBy=multi-user.target

@@ -45,3 +45,39 @@ Nothing rotates them automatically; start-stack truncates >5MB.
 - Muse quota reset: Fri 13:00 HKT — todo item seeded in project view.
 - Relay root tests on Windows: temp-SQLite teardown `WinError 32`
   errors are pre-existing; Linux CI is the proof.
+
+## Windows per-user logon join package (design specification)
+
+This is a package design only; it has not been installed or registered in
+Task Scheduler. The single logon action is `agent-bus join`, run once for
+the signed-in user by a Task Scheduler task triggered **At log on**. Register
+it with that user's SID, `Interactive` logon, and `RunLevel Limited`; set
+multiple-instance behavior to `IgnoreNew`. The action must not request
+administrator rights, create a second startup entry, or install applications.
+
+`agent-bus join` must be safe to rerun. It checks for an already-running
+package-owned daemon before starting one, then verifies the daemon through its
+configured loopback health endpoint. It checks the configured OpenCode service
+through its explicit loopback URL and starts it only when its executable and
+arguments are already configured and no matching process is running. It must
+not guess a port, kill or replace an unrelated process, expose a public bind,
+or change credentials. WorkBuddy is a presence/status check only (`codebuddy`
+on `PATH`); do not submit prompts or run `codebuddy -c -p`. Missing or unhealthy
+components produce `BLOCKED: <exact component and observed reason>`; print
+`GREEN` only when all configured checks pass.
+
+Use one per-user singleton lock and verify process owner, executable path, and
+command line before treating an existing process as package-owned. Re-running
+the join performs checks and starts only a configured component that is
+confirmed absent; it does not restart or stop anything. Rollback removes only
+the named per-user scheduled task and package-owned startup metadata. It may
+stop a process only after re-verifying the recorded PID, owner, executable,
+and command line; it must preserve shared state and credentials. No firewall,
+VPN/Tailscale, permission, or application-install changes are part of this
+package.
+
+Local owner actions before packaging: confirm the Windows executable/config
+paths; provide the exact OpenCode loopback URL and existing start command;
+confirm whether WorkBuddy is already installed and its expected CLI name; then
+create or remove the single per-user scheduled task. The package does not
+access the desktop or perform those owner choices automatically.

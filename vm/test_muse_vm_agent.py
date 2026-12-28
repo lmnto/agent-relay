@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -98,10 +99,37 @@ def make_job(**overrides):
         "conversation_id": "conv_test",
         "type": "question",
         "title": "Review the notes",
-        "instruction": "Please review the notes. MUSEVM-DAEMON-OK",
+        "instruction": "Review the notes\n\nEnvelope id=test; rules and evidence metadata follow.",
         "allow_write": False,
         "allow_network": False,
     }
+    job.update(overrides)
+    return job
+
+
+def make_silent_proof_job(**overrides):
+    title = m.SILENT_PROOF_TITLE
+    job = make_job(
+        job_id=m.SILENT_PROOF_JOB_ID,
+        project_id="agent-bus",
+        conversation_id="conv_silent_test_20261228",
+        folder=".",
+        type="task",
+        title=title,
+        instruction=(
+            "[task] " + title
+            + "\n\nEnvelope id=20261228-090432-silent-test-20261228-read-only-h-82ad "
+            "to=muse:vm:cue-whatsapp via=mailbox port=worker-mailbox "
+            "mode=current folder=.\n"
+            "Done criteria: task done with evidence, or exact blocker named\n"
+            "Evidence needed: structured result: status, files, tests, exact error, next\n"
+            "Rules: free tier only, no internet ports, no secrets, no owner name in sends."
+        ),
+        assignee_id="muse:vm:cue-whatsapp",
+        allow_write=False,
+        allow_network=False,
+        approval_required=False,
+    )
     job.update(overrides)
     return job
 
@@ -300,10 +328,150 @@ class MuseVmAgentTest(unittest.TestCase):
         self.assertTrue(all(x.endswith("-free") for x in models))
         self.assertEqual(envelope["status"], "done")
         self.assertEqual(envelope["final_text"], "rotated ok")
+        self.assertEqual(fake_run.calls[0]["argv"][-1], "Review the notes")
+
+    def test_multiline_task_body_is_preserved_and_exact_footer_removed(self):
+        title = "Review the notes"
+        task_line = "Check the existing session summary."
+        job = make_job(
+            title=title,
+            instruction=(title + "\n" + task_line
+                         + "\n\nEnvelope id=f76; rules and evidence metadata follow."
+                         + "\nInjected footer metadata is not task text."),
+        )
+        agent, opener = self.make_agent(job)
+        fake_run = FakeRun()
+        with mock.patch.object(m.subprocess, "run", fake_run):
+            envelope = agent.once()
+        self.assertEqual(fake_run.calls[0]["argv"][-1], title + "\n" + task_line)
+        self.assertEqual(envelope["status"], "done")
+        posted = opener.find("/result")[0]["body"]
+        self.assertEqual(posted["status"], "done")
+        self.assertIn("hello from opencode", posted["final_text"])
+
+    def test_unrecognized_footer_lookalike_remains_task_text(self):
+        title = "Review the notes"
+        near_match = "Envelope id=f76; unsupported footer terms must be ignored."
+        job = make_job(title=title, instruction=title + "\n\n" + near_match)
+        agent, _opener = self.make_agent(job)
+        fake_run = FakeRun()
+        with mock.patch.object(m.subprocess, "run", fake_run):
+            result = agent.run_opencode(job)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(fake_run.calls[0]["argv"][-1], title + "\n\n" + near_match)
+
+    def test_live_worker_footer_strips_metadata_and_preserves_title_and_task_lines(self):
+        title = "Review the notes"
+        instruction = (
+            "[question] " + title + "\nCheck the first task line.\n"
+            "Preserve this second legitimate instruction.\n\n"
+            "Envelope id=20261228-090432-silent-test-20261228-read-only-h-82ad "
+            "to=muse:vm:cue-whatsapp via=mailbox port=worker-mailbox "
+            "mode=current folder=.\n"
+            "Done criteria: task done with evidence\n"
+            "Evidence needed: structured result\n"
+            "Rules: free tier only, no secrets."
+        )
+        parsed_title, task = m.parse_claimed_task(make_job(
+            title=title, type="question", instruction=instruction))
+        self.assertEqual(parsed_title, title)
+        self.assertEqual(task, "[question] " + title
+                         + "\nCheck the first task line.\n"
+                         "Preserve this second legitimate instruction.")
+        self.assertNotIn("Done criteria", task)
+        self.assertNotIn("Rules:", task)
+
+    def test_live_worker_footer_near_match_remains_task_text(self):
+        title = "Review the notes"
+        near_match = (
+            "Envelope id=test to=muse:vm:cue-whatsapp via=mailbox "
+            "port=worker-mailbox mode=legacy folder=."
+        )
+        job = make_job(title=title, instruction=title + "\n\n" + near_match
+                       + "\nThis remains task text.")
+        parsed_title, task = m.parse_claimed_task(job)
+        self.assertEqual(parsed_title, title)
+        self.assertEqual(task, title + "\n\n" + near_match
+                         + "\nThis remains task text.")
+
+    def test_standard_type_prefixed_title_header_is_matched(self):
+        title = "Review the notes"
+        job = make_job(title=title,
+                       instruction="[question] " + title
+                       + "\nCheck the existing session summary."
+                       + "\n\nEnvelope id=test; rules and evidence metadata follow."
+                       + "\nFooter metadata not sent to the harness.")
+        agent, _opener = self.make_agent(job)
+        fake_run = FakeRun()
+        with mock.patch.object(m.subprocess, "run", fake_run):
+            result = agent.run_opencode(job)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(fake_run.calls[0]["argv"][-1],
+                         "[question] " + title + "\nCheck the existing session summary.")
+
+    def test_silent_proof_requires_read_only_no_network_scope(self):
+        job = make_silent_proof_job(allow_network=True)
+        agent, opener = self.make_agent(job)
+        fake_run = FakeRun()
+        with mock.patch.object(m.subprocess, "run", fake_run):
+            envelope = agent.once()
+        self.assertEqual(fake_run.calls, [])
+        self.assertEqual(envelope["status"], "input_required")
+        self.assertIn("exact authorized f630 task", envelope["exact_error"])
+        self.assertEqual(opener.find("/result")[0]["body"]["status"], "input_required")
+
+    def test_exact_silent_proof_returns_hostname_and_utc_without_harness(self):
+        agent, opener = self.make_agent(make_silent_proof_job())
+        fake_run = FakeRun()
+        with mock.patch.object(m.socket, "gethostname", return_value="proof-host"):
+            with mock.patch.object(m.subprocess, "run", fake_run):
+                envelope = agent.once()
+        self.assertEqual(fake_run.calls, [])
+        self.assertEqual(envelope["status"], "done")
+        self.assertTrue(envelope["final_text"].startswith(
+            "SILENT-TEST-PONG hostname=proof-host UTC="))
+        self.assertTrue(envelope["final_text"].endswith("Z"))
+        self.assertEqual(opener.find("/result")[0]["body"]["status"], "done")
+
+    def test_silent_proof_rejects_changed_identity_task_or_scope(self):
+        mutations = (
+            {"job_id": "another-existing-job"},
+            {"title": m.SILENT_PROOF_TITLE + " Extra instruction."},
+            {"assignee_id": "muse:vm:opencode"},
+            {"folder": "other"},
+            {"allow_write": True},
+            {"allow_network": True},
+            {"approval_required": True},
+            {"instruction": "[task] " + m.SILENT_PROOF_TITLE + "\nExtra instruction."},
+        )
+        for override in mutations:
+            with self.subTest(override=override):
+                job = make_silent_proof_job(**override)
+                agent, _opener = self.make_agent(job)
+                fake_run = FakeRun()
+                with mock.patch.object(m.subprocess, "run", fake_run):
+                    result = agent.run_opencode(job)
+                self.assertEqual(result["status"], "input_required")
+                self.assertEqual(fake_run.calls, [])
+
+    def test_mismatched_title_first_line_blocks_execution(self):
+        job = make_job(instruction="Review the notes\nEnvelope metadata",
+                       title="Different title")
+        agent, opener = self.make_agent(job)
+        fake_run = FakeRun()
+        with mock.patch.object(m.subprocess, "run", fake_run):
+            envelope = agent.once()
+        self.assertEqual(fake_run.calls, [])
+        self.assertEqual(envelope["status"], "input_required")
+        self.assertIn("does not match the first instruction line", envelope["exact_error"])
+        self.assertEqual(opener.find("/result")[0]["body"]["status"], "input_required")
 
     # -- result + event --------------------------------------------------------
     def test_result_author_stamped_and_event_marker(self):
-        agent, opener = self.make_agent(make_job())
+        title = "Review the notes"
+        agent, opener = self.make_agent(make_job(
+            instruction=(title + "\n\nEnvelope id=test; rules and evidence metadata follow."
+                         + "\nMUSEVM-DAEMON-OK")))
         token = agent.ensure_token()
         fake_run = FakeRun(results=[("hello from opencode", "", 0)])
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -331,7 +499,7 @@ class MuseVmAgentTest(unittest.TestCase):
         self.assertEqual(events[0]["auth"], f"Bearer {token}")
         self.assertEqual(events[0]["body"]["kind"], "output")
         self.assertEqual(events[0]["body"]["author_id"], "muse:vm:opencode")
-        self.assertIn("MUSEVM-DAEMON-OK", events[0]["body"]["body"])
+        self.assertNotIn("MUSEVM-DAEMON-OK", events[0]["body"]["body"])
         self.assertIn("hello from opencode", events[0]["body"]["body"])
         self.assertLessEqual(len(events[0]["body"]["body"]), 8000)
 
@@ -350,18 +518,21 @@ class MuseVmAgentTest(unittest.TestCase):
         self.assertEqual(sent["status"], "failed")
 
     def test_payload_caps(self):
-        job = make_job(
-            instruction="review " + ("x" * 5000) + " MUSEVM-DAEMON-OK")
+        title = "Review the notes"
+        job = make_job(instruction=(title + "\n" + ("x" * 5000)
+                       + "\n\nEnvelope id=test; rules and evidence metadata follow."
+                       + "\nMUSEVM-DAEMON-OK"))
         agent, opener = self.make_agent(job)
         fake_run = FakeRun(results=[("a" * 20000, "", 0)])
         with mock.patch.object(m.subprocess, "run", fake_run):
             envelope = agent.once()
         argv = fake_run.calls[0]["argv"]
         self.assertEqual(len(argv[-1]), 4000)
+        self.assertTrue(argv[-1].startswith(title + "\n"))
         self.assertEqual(len(envelope["final_text"]), 12000)
         event_body = opener.find("/relay/events")[0]["body"]["body"]
         self.assertLessEqual(len(event_body), 8000)
-        self.assertIn("MUSEVM-DAEMON-OK", event_body)
+        self.assertNotIn("MUSEVM-DAEMON-OK", event_body)
 
     # -- helpers ---------------------------------------------------------------
     def test_extract_marker_and_backoff(self):

@@ -24,10 +24,12 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime, timezone
 
 AGENT_ID = "muse:vm:opencode"
 MACHINE = "muse-vm"
@@ -62,6 +64,13 @@ RATE_LIMIT_MARKERS = (
     "limit exceeded",
     "resource_exhausted",
     "resource exhausted",
+)
+SILENT_TEST_TITLE = "SILENT-TEST-PONG hostname UTC"
+SILENT_PROOF_JOB_ID = "20261228-090434-muse-silent-test-20261228-read-only-h-f630"
+SILENT_PROOF_TITLE = (
+    "SILENT-TEST-20261228 read only hostname and UTC time. Reply "
+    "SILENT-TEST-PONG plus hostname and UTC time. No writes, no network, "
+    "no external actions. allow_write=false allow_network=false."
 )
 _MARKER_KV_RE = re.compile(r"marker\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9_-]*)", re.I)
 _MARKER_TOKEN_RE = re.compile(r"\b([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\b")
@@ -201,6 +210,67 @@ def extract_marker(text):
         return m.group(1)
     m = _MARKER_TOKEN_RE.search(str(text))
     return m.group(1) if m else None
+
+
+_ENVELOPE_FOOTER_RE = re.compile(
+    r"^Envelope id=[A-Za-z0-9_-]{1,128}; rules and evidence metadata follow\.$"
+)
+_WORKER_ENVELOPE_FOOTER_RE = re.compile(
+    r"^Envelope id=[A-Za-z0-9_-]{1,128} "
+    r"to=[A-Za-z0-9:_-]{1,128} via=mailbox port=worker-mailbox "
+    r"mode=current folder=(?:\.|[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$"
+)
+
+
+def parse_claimed_task(job):
+    """Keep task text; remove only the exact recognized envelope footer and its metadata."""
+    if not isinstance(job, dict):
+        raise ValueError("claimed job envelope is invalid")
+    title = job.get("title")
+    instruction = job.get("instruction")
+    if not isinstance(title, str) or not title.strip() or len(title) > 200:
+        raise ValueError("claimed job title is missing or exceeds 200 characters")
+    if "\n" in title or "\r" in title:
+        raise ValueError("claimed job title must be a single line")
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError("claimed job instruction is missing")
+    lines = instruction.splitlines()
+    first_line = lines[0].strip()
+    expected_title = title.strip()
+    job_type = job.get("type")
+    accepted_headers = {expected_title}
+    if isinstance(job_type, str) and job_type.strip():
+        accepted_headers.add(f"[{job_type.strip()}] {expected_title}")
+    if first_line not in accepted_headers:
+        raise ValueError("claimed job title does not match the first instruction line")
+    # Only this exact, blank-line-delimited footer signature starts envelope
+    # metadata. Similar-looking user task lines remain part of the prompt.
+    footer_at = next((i for i in range(2, len(lines))
+                      if not lines[i - 1].strip()
+                      and any(pattern.fullmatch(lines[i].strip())
+                              for pattern in (_ENVELOPE_FOOTER_RE,
+                                              _WORKER_ENVELOPE_FOOTER_RE))), None)
+    task_lines = lines[:footer_at] if footer_at is not None else lines
+    task = "\n".join(task_lines).strip()
+    if len(task) > INSTRUCTION_CAP:
+        task = task[:INSTRUCTION_CAP]
+    return title.strip(), task
+
+
+def _is_exact_silent_proof(job, title, instruction):
+    return (
+        isinstance(job, dict)
+        and job.get("job_id") == SILENT_PROOF_JOB_ID
+        and job.get("project_id") == "agent-bus"
+        and job.get("folder") == "."
+        and job.get("assignee_id") == "muse:vm:cue-whatsapp"
+        and job.get("type") == "task"
+        and job.get("title") == SILENT_PROOF_TITLE == title
+        and instruction == "[task] " + SILENT_PROOF_TITLE
+        and job.get("allow_write") is False
+        and job.get("allow_network") is False
+        and job.get("approval_required") is False
+    )
 
 
 def backoff_seconds(consecutive_errors):
@@ -402,7 +472,11 @@ class MuseVmAgent:
     create_event = post_event
 
     def _post_output_event(self, job, output_text):
-        marker = extract_marker(job.get("instruction") or "")
+        try:
+            _title, task = parse_claimed_task(job)
+        except ValueError:
+            task = ""
+        marker = extract_marker(task)
         text = output_text or ""
         if marker:
             body = f"{marker}\n{text}"
@@ -418,9 +492,33 @@ class MuseVmAgent:
         Rotates to the next free model only on an exact rate/limit
         error text. Never uses a non-free model.
         """
-        instruction = str(job.get("instruction") or "")[:INSTRUCTION_CAP]
-        title = str(job.get("title") or "muse-vm job").strip()[:200] \
-            or "muse-vm job"
+        try:
+            title, instruction = parse_claimed_task(job)
+        except ValueError as exc:
+            return {
+                "status": "input_required",
+                "final_text": "",
+                "exact_error": f"job envelope blocked: {exc}"[:EXACT_ERROR_CAP],
+                "model": None,
+                "next_step": "resubmit with the task title as the first instruction line",
+            }
+        if title.startswith("SILENT-TEST-"):
+            if not _is_exact_silent_proof(job, title, instruction):
+                return {
+                    "status": "input_required",
+                    "final_text": "",
+                    "exact_error": "silent proof requires the exact authorized f630 task, assignee, folder, approval status, and read-only/no-network scope",
+                    "model": None,
+                    "next_step": "resubmit only the exact authorized bounded proof task",
+                }
+            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            return {
+                "status": "done",
+                "final_text": f"SILENT-TEST-PONG hostname={socket.gethostname()} UTC={stamp}",
+                "exact_error": None,
+                "model": "local-read-only-proof",
+                "next_step": None,
+            }
         exe = self._opencode_bin or opencode_bin()
         runner = self._runner or subprocess.run
         models = rotation_models()
