@@ -118,3 +118,26 @@ test("admin pair by token hash, token never travels", () => {
   assert.throws(() => b.pairHash("human:manto", hash), /not allowed/);
   assert.throws(() => b.pairHash("local:opencode:general", "short"), /sha256/);
 });
+
+test("orchestrator reads inside, coder reads own and unassigned only", () => {
+  const b = box();
+  const coder = paired(b);
+  b.pairHash("muse:vm:cue-whatsapp", "b".repeat(64), "cue", "orchestrator");
+  b.heartbeat("muse:vm:cue-whatsapp", { machine: "cue" });
+  b.createJob({ job_id: "mine", instruction: "x", folder: ".", assignee_id: coder });
+  b.createJob({ job_id: "theirs", instruction: "y", folder: ".", assignee_id: "muse:vm:opencode" });
+  b.createJob({ job_id: "pool", instruction: "z", folder: "." });
+  assert.deepEqual(b.listJobs({}, coder).jobs.map(j => j.job_id).sort(), ["mine", "pool"]);
+  assert.equal(b.listJobs({}, "muse:vm:cue-whatsapp").count, 3);
+  assert.throws(() => b.getJob("theirs", coder), /outside viewer scope/);
+  assert.equal(b.getJob("theirs", "muse:vm:cue-whatsapp").job_id, "theirs");
+  assert.equal(b.status(coder).role, "coder");
+  assert.deepEqual(Object.keys(b.status(coder).daemons), [coder]);
+  assert.equal(b.status("muse:vm:cue-whatsapp").role, "orchestrator");
+  assert.throws(() => b.pairHash("muse:vm:x", "c".repeat(64), "x", "admin"), /role/);
+});
+
+test("ping job type allowed for priority ping", () => {
+  const b = box(); paired(b);
+  assert.equal(b.createJob({ job_id: "p1", type: "ping", instruction: "ping", folder: "." }).type, "ping");
+});

@@ -14,7 +14,7 @@ export const CAPS = {
   maxAttempts: 5,
 };
 
-const JOB_TYPES = new Set(["task","summarise_file","code_change","build_test","local_check","question"]);
+const JOB_TYPES = new Set(["ping","task","summarise_file","code_change","build_test","local_check","question"]);
 const EVENT_KINDS = new Set(["ping","broadcast","message","prompt","output","tool","status","next_step","approval","error","presence","note","assignment","bid","alert"]);
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
@@ -103,21 +103,33 @@ export class Mailbox {
     this.s.daemonTokens[rec.agent_id] = { hash: tokenHash, machine: machine ?? null, paired_at: iso(this.now()) };
     return { ok: true, agent_id: rec.agent_id };
   }
-  pairHash(agentId, tokenHash, machine) {
+  pairHash(agentId, tokenHash, machine, role = "coder") {
     // Admin registers the SHA-256 hash of a token the daemon already
     // holds locally. The token itself never travels, and the hash
     // cannot be used as a bearer token because auth hashes it again.
+    // Role is set by admin only: coder reads own and unassigned jobs,
+    // orchestrator reads inside the mailbox and assigns work.
     if (!/^(local|muse:vm):[a-z0-9:_-]+$/.test(agentId || ""))
       err(400, "agent_id not allowed");
     if (!/^[0-9a-f]{64}$/.test(tokenHash || ""))
       err(400, "token_hash must be sha256 hex");
-    this.s.daemonTokens[agentId] = { hash: tokenHash, machine: machine ?? null, paired_at: iso(this.now()) };
-    return { ok: true, agent_id: agentId, paired: true };
+    if (!["coder", "orchestrator"].includes(role))
+      err(400, "role must be coder or orchestrator");
+    this.s.daemonTokens[agentId] = { hash: tokenHash, machine: machine ?? null, role, paired_at: iso(this.now()) };
+    return { ok: true, agent_id: agentId, paired: true, role };
   }
   authDaemon(tokenHash) {
     for (const [agentId, rec] of Object.entries(this.s.daemonTokens))
       if (rec.hash === tokenHash) return agentId;
     err(401, "bad daemon token");
+  }
+  daemonRole(agentId) {
+    if (agentId === "muse:cloud") return "orchestrator";
+    return this.s.daemonTokens[agentId]?.role ?? "coder";
+  }
+  canReadJob(viewer, job) {
+    if (!viewer || this.daemonRole(viewer) === "orchestrator") return true;
+    return !job.assignee_id || job.assignee_id === viewer || job.claimed_by === viewer;
   }
   rotateToken(agentId, newTokenHash) {
     if (!this.s.daemonTokens[agentId]) err(401, "not paired");
@@ -290,14 +302,14 @@ export class Mailbox {
     return { ok: true }; }
   cancel(jobId, reason = "cancelled") { const j = this.#job(jobId);
     if (!["done","dead"].includes(j.state)) { j.state = j.status = "cancelled"; j.exact_error = reason; } return { ok: true, state: j.state }; }
-  assign(jobId, assigneeId) { const j = this.#job(jobId);
+  assign(jobId, assigneeId, authorId = "muse:cloud") { const j = this.#job(jobId);
     if (!this.s.identities[assigneeId]) err(400, "unknown assignee_id"); j.assignee_id = assigneeId;
-    this.#event({ kind: "assignment", author_id: "muse:cloud", project_id: j.project_id, job_id: jobId, body: `assigned ${jobId} to ${assigneeId}`, mentions: [assigneeId] }, true);
+    this.#event({ kind: "assignment", author_id: authorId, project_id: j.project_id, job_id: jobId, body: `assigned ${jobId} to ${assigneeId}`, mentions: [assigneeId] }, true);
     return { ok: true }; }
 
-  listJobs({ limit = 50, project_id, conversation_id, state, parent_job_id } = {}) {
+  listJobs({ limit = 50, project_id, conversation_id, state, parent_job_id } = {}, viewer = null) {
     this.sweep();
-    let jobs = Object.values(this.s.jobs).sort((a, b) => b.seq - a.seq);
+    let jobs = Object.values(this.s.jobs).filter(j => this.canReadJob(viewer, j)).sort((a, b) => b.seq - a.seq);
     if (project_id) jobs = jobs.filter(j => j.project_id === project_id);
     if (conversation_id) jobs = jobs.filter(j => j.conversation_id === conversation_id);
     if (state) jobs = jobs.filter(j => j.state === state);
@@ -305,7 +317,11 @@ export class Mailbox {
     jobs = jobs.slice(0, Math.min(Math.max(limit, 1), 200));
     return { jobs, count: jobs.length };
   }
-  getJob(jobId) { this.sweep(); return this.#job(jobId); }
+  getJob(jobId, viewer = null) {
+    this.sweep(); const job = this.#job(jobId);
+    if (!this.canReadJob(viewer, job)) err(403, "job outside viewer scope");
+    return job;
+  }
 
   // ---- events ----
   #event(spec, internal = false) {
@@ -350,21 +366,29 @@ export class Mailbox {
     validateProject(project_id ?? "agent-bus");
     return this.#event({ ...spec, kind, author_id: authorId, project_id: project_id ?? "agent-bus", conversation_id: conversation_id ?? null });
   }
-  listEvents({ since = 0, limit = 100, project_id, conversation_id, kind } = {}) {
+  listEvents({ since = 0, limit = 100, project_id, conversation_id, kind, _all = false } = {}, viewer = null) {
     let evs = this.s.events.filter(e => e.seq > since);
+    if (viewer && this.daemonRole(viewer) !== "orchestrator")
+      evs = evs.filter(e => e.author_id === viewer || e.mentions?.includes(viewer) ||
+        (e.job_id && this.s.jobs[e.job_id] && this.canReadJob(viewer, this.s.jobs[e.job_id])));
     if (project_id) evs = evs.filter(e => e.project_id === project_id);
     if (conversation_id) evs = evs.filter(e => e.conversation_id === conversation_id);
     if (kind) evs = evs.filter(e => e.kind === kind);
-    evs = evs.slice(0, Math.min(Math.max(limit, 1), 500));
+    if (!_all) evs = evs.slice(0, Math.min(Math.max(limit, 1), 500));
     return { events: evs, count: evs.length, next_since: evs.length ? evs[evs.length - 1].seq : since };
   }
 
-  listIdentities() { return { identities: Object.values(this.s.identities) }; }
-  listProjects() {
+  listIdentities(viewer = null) {
+    const all = Object.values(this.s.identities);
+    if (viewer && this.daemonRole(viewer) !== "orchestrator")
+      return { identities: all.filter(i => i.agent_id === viewer) };
+    return { identities: all };
+  }
+  listProjects(viewer = null) {
     const map = new Map();
     const blank = (pid) => ({ project_id: pid, job_count: 0, event_count: 0, conversations: new Set(), states: {}, pending: 0, active: 0, done: 0, last_activity_at: null });
     map.set("agent-bus", blank("agent-bus"));
-    for (const j of Object.values(this.s.jobs)) {
+    for (const j of Object.values(this.s.jobs).filter(j => this.canReadJob(viewer, j))) {
       const p = map.get(j.project_id) ?? blank(j.project_id); map.set(j.project_id, p);
       p.job_count++; p.states[j.state] = (p.states[j.state] ?? 0) + 1;
       if (j.conversation_id) p.conversations.add(j.conversation_id);
@@ -373,23 +397,28 @@ export class Mailbox {
       if (j.state === "done") p.done++;
       p.last_activity_at = j.created_at;
     }
-    for (const e of this.s.events) { const p = map.get(e.project_id) ?? blank(e.project_id); map.set(e.project_id, p); p.event_count++; }
+    const visibleEvents = this.listEvents({ since: 0, _all: true }, viewer).events;
+    for (const e of visibleEvents) { const p = map.get(e.project_id) ?? blank(e.project_id); map.set(e.project_id, p); p.event_count++; }
     const projects = [...map.values()].map(p => ({ ...p, conversations: [...p.conversations], conversation_count: p.conversations.size }));
     return { projects, count: projects.length };
   }
 
-  status() {
+  status(viewer = null) {
     this.sweep();
     const counts = {};
-    for (const j of Object.values(this.s.jobs)) counts[j.state] = (counts[j.state] ?? 0) + 1;
+    const visibleJobs = Object.values(this.s.jobs).filter(j => this.canReadJob(viewer, j));
+    for (const j of visibleJobs) counts[j.state] = (counts[j.state] ?? 0) + 1;
     const day = iso(this.now()).slice(0, 10);
+    const daemonIds = viewer && this.daemonRole(viewer) !== "orchestrator"
+      ? [viewer].filter(a => this.s.daemonTokens[a]) : Object.keys(this.s.daemonTokens);
     return {
       version: 5, transport: "cloudflare-worker-do",
-      daemons: Object.fromEntries(Object.keys(this.s.daemonTokens).map(a => [a, {
-        paired: true, fresh: this.heartbeatFresh(a), busy: !!this.s.heartbeats[a]?.busy,
+      viewer: viewer ?? "muse:cloud", role: this.daemonRole(viewer ?? "muse:cloud"),
+      daemons: Object.fromEntries(daemonIds.map(a => [a, {
+        paired: true, fresh: this.heartbeatFresh(a), busy: !!this.s.heartbeats[a]?.busy, role: this.daemonRole(a),
         known_conversations: this.s.heartbeats[a]?.known_conversations?.length ?? 0 }])),
-      jobs: counts, events: this.s.events.length, next_seq: this.s.seq,
-      identities: Object.keys(this.s.identities).length,
+      jobs: counts, events: this.listEvents({ since: 0, _all: true }, viewer).count, next_seq: this.s.seq,
+      identities: this.listIdentities(viewer).identities.length,
       usage_today: this.s.usage[day] ?? { requests: 0, bytes_out: 0 },
       daily_self_cap: CAPS.dailyRequests, imported_at: this.s.importedAt,
     };
