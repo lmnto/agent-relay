@@ -42,6 +42,9 @@ except ImportError:  # package import (local.daemon)
 ROOT_DEFAULT = r"C:\Users\totot\Documents\antigravity_projects"
 LEASE_SECS = 120
 EXEC_TIMEOUT_SECS = 900
+# Hong Kong / free-tier region blocks: a pinned session on one of these models
+# cannot serve a dispatched job, so the daemon rotates to a fresh session.
+DEFAULT_REGION_BLOCKED_MODELS = {"opencode/muse-ember-1.1-free"}
 
 
 class JobError(Exception):
@@ -180,6 +183,22 @@ def dispatch_spec(job):
     if agent and len(agent) <= 64:
         out["agent"] = agent
     return out
+
+
+def model_from_session_info(info):
+    """Normalized {providerID, modelID} from OpenCode session info.
+
+    Returns None when the session has no model set: model-less sessions honor
+    the admission's dispatch model, so they need no rotation.
+    """
+    m = info.get("model") if isinstance(info, dict) else None
+    if not isinstance(m, dict):
+        return None
+    provider = str(m.get("providerID") or "").strip()
+    model_id = str(m.get("id") or m.get("modelID") or "").strip()
+    if not (provider and model_id):
+        return None
+    return {"providerID": provider, "modelID": model_id}
 
 
 # ---------------------------------------------------------------- OpenCode
@@ -419,6 +438,59 @@ class Daemon:
         self.conversations.put(cid, sid, folder_rel, title=f"relay:{cid}")
         return cid, sid, folder_rel, self.conversations.get(cid)
 
+    def _session_model(self, sid):
+        """(known, model) from session_info; known=False when unavailable."""
+        fn = getattr(self.oc, "session_info", None)
+        if fn is None:
+            return False, None
+        try:
+            info = fn(sid) or {}
+        except Exception:
+            return False, None
+        return True, model_from_session_info(info)
+
+    def _route_for_dispatch(self, job, routed, spec):
+        """Keep the existing session only when it can run job.dispatch.model.
+
+        Existing OpenCode sessions stay pinned to their own model; admission
+        body/prompt/PATCH cannot override it. A model-less session honors the
+        dispatch model. When the pinned model differs or is region blocked,
+        create a fresh session for this job and update the conversation map so
+        routing and result authorship stay on the same conversation_id.
+        """
+        requested = spec.get("model")
+        if not requested:
+            return routed  # no/ malformed dispatch model: session default
+        known, current = self._session_model(routed["session_id"])
+        if not known or current is None:
+            return routed  # can't inspect or model-less: admission model applies
+        same = (current["providerID"] == requested["providerID"]
+                and current["modelID"] == requested["modelID"])
+        configured = self.cfg.get("region_blocked_models")
+        if configured is None:
+            configured = DEFAULT_REGION_BLOCKED_MODELS
+        blocked = {str(m).strip().lower() for m in configured}
+        current_key = f"{current['providerID']}/{current['modelID']}".lower()
+        if same and current_key not in blocked:
+            return routed
+        reason = "region-blocked" if current_key in blocked else "model-mismatch"
+        old_sid = routed["session_id"]
+        cid = routed["conversation_id"]
+        folder_rel = routed["folder_rel"]
+        folder_abs = resolve_folder(self.cfg.get("root", ROOT_DEFAULT), folder_rel,
+                                    create=bool(job.get("create_folder")))
+        title = routed.get("title") or f"relay:{cid}"
+        new_sid = self.oc.create_session(title, folder_abs)
+        if cid and cid != "current":
+            entry = self.conversations.get(cid) or {}
+            self.conversations.put(cid, new_sid, folder_rel,
+                                   title=entry.get("title") or title)
+        fresh = dict(routed)
+        fresh.update({"session_id": new_sid, "folder": folder_abs,
+                      "is_general": False, "routed_from": old_sid,
+                      "route_reason": reason})
+        return fresh
+
     def route(self, job):
         """Routing table lookup: identifier -> {conversation_id, session_id, folder, title}.
 
@@ -561,10 +633,14 @@ class Daemon:
             if conflict:
                 self.relay.release(job_id, conflict)
                 return {"job_id": job_id, "status": "released", "exact_error": conflict}
+        spec = dispatch_spec(job)
         try:
             routed = self.route(job)
+            was_general = routed.get("is_general")
+            routed = self._route_for_dispatch(job, routed, spec)
             cid, sid, folder_rel = routed["conversation_id"], routed["session_id"], routed["folder_rel"]
-            self.routing_notice(job, cid, sid, folder_rel)
+            if not was_general:
+                self.routing_notice(job, cid, sid, folder_rel)
         except Exception as e:
             self.relay.release(job_id, e)
             return {"job_id": job_id, "status": "released", "exact_error": str(e)}
@@ -599,7 +675,7 @@ class Daemon:
             pass
         admitted_after_ms = 0
         try:
-            admitted = self.oc.admit_synthetic(sid, instruction, admission_id, **dispatch_spec(job))
+            admitted = self.oc.admit_synthetic(sid, instruction, admission_id, **spec)
             admitted_after_ms = int(((admitted or {}).get("time") or {}).get("created", 0))
         except Exception as e:
             self.relay.release(job_id, e)
@@ -662,14 +738,24 @@ class Daemon:
                     continue
                 admitted_after_ms = 0
                 found = False
-                try:
-                    for m in self.oc.list_messages(sid):
-                        if m.get("id") == admission_id:
-                            admitted_after_ms = int((m.get("time") or {}).get("created", 0))
-                            found = True
-                            break
-                except Exception:
-                    found = False
+                # A current-mode job rotated to a fresh session is mapped under
+                # its conversation_id; check that session too before releasing.
+                candidate_sids = [sid]
+                mapped = self.conversations.get(job.get("conversation_id") or "")
+                if mapped and mapped.get("session_id") not in candidate_sids:
+                    candidate_sids.append(mapped["session_id"])
+                for candidate in candidate_sids:
+                    try:
+                        for m in self.oc.list_messages(candidate):
+                            if m.get("id") == admission_id:
+                                admitted_after_ms = int((m.get("time") or {}).get("created", 0))
+                                sid = candidate
+                                found = True
+                                break
+                    except Exception:
+                        found = False
+                    if found:
+                        break
                 if not found:
                     self.relay.release(job_id, "orphaned admitted job: admission message not found in session")
                     resumed.append((job_id, "released-notfound"))

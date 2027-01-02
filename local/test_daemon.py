@@ -1,4 +1,4 @@
-import json, os, sys, tempfile, time, unittest
+import json, os, sys, tempfile, time, unittest, unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import daemon as dm
@@ -27,6 +27,7 @@ class FakeOpenCode:
     def __init__(self, fail_admit=False):
         self.sessions = {}
         self.admits = []
+        self.admit_kwargs = []
         self.fail_admit = fail_admit
         self.n = 0
 
@@ -36,10 +37,11 @@ class FakeOpenCode:
         self.sessions[sid] = {"folder": folder, "title": title, "msgs": []}
         return sid
 
-    def admit_synthetic(self, sid, text, adm_id):
+    def admit_synthetic(self, sid, text, adm_id, **kwargs):
         if self.fail_admit:
             raise dm.JobError("admission boom")
         self.admits.append((sid, text, adm_id))
+        self.admit_kwargs.append(kwargs)
         now_ms = int(time.time() * 1000)
         # Simulate the session agent finishing with a plain final text.
         self.sessions[sid]["msgs"].append({
@@ -50,6 +52,18 @@ class FakeOpenCode:
 
     def list_messages(self, sid):
         return self.sessions.get(sid, {}).get("msgs", [])
+
+
+def with_session_models(oc, models):
+    """Attach session_info: models maps sid -> {providerID, modelID} or None."""
+    def info(sid):
+        out = {"time": {"idle": int(time.time() * 1000) + 60000}}
+        m = models.get(sid)
+        if m:
+            out["model"] = {"providerID": m["providerID"], "id": m["modelID"]}
+        return out
+    oc.session_info = info
+    return oc
 
 
 def make_daemon(tmp, oc=None, current=None):
@@ -267,9 +281,10 @@ class DaemonTests(unittest.TestCase):
                 super().__init__()
                 self.polls = 0
                 self.sid = None
-            def admit_synthetic(self, sid, text, adm_id):
+            def admit_synthetic(self, sid, text, adm_id, **kwargs):
                 self.sid = sid
                 self.admits.append((sid, text, adm_id))
+                self.admit_kwargs.append(kwargs)
                 return {"id": adm_id, "time": {"created": 1000}}
             def session_active(self):
                 # Round-4 gap: session absent from active map between steps
@@ -459,6 +474,120 @@ class DaemonTests(unittest.TestCase):
                            "folder": "proj"})
         self.assertEqual(r["status"], "released")
         self.assertIn("allow_write=false", r["exact_error"])
+
+
+class DispatchModelRouteTests(unittest.TestCase):
+    DISPATCH = {"model": "opencode/deepseek-v4.1-flash-free"}
+    REQUESTED = {"providerID": "opencode", "modelID": "deepseek-v4.1-flash-free"}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.tmp, "proj"))
+
+    def test_dispatch_model_present_matching_session_stays(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        with_session_models(oc, {sid: self.REQUESTED})
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "dm1", "conversation_id": "conv_dm1",
+                             "session_mode": "current", "folder": "proj",
+                             "dispatch": self.DISPATCH, "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        self.assertEqual(env["session_id"], sid)
+        self.assertEqual(d.oc.admits[0][0], sid)
+        self.assertEqual(oc.admit_kwargs[-1]["model"], self.REQUESTED)
+        self.assertEqual(env["author_id"], "local:opencode:conv_dm1")
+
+    def test_dispatch_model_present_model_less_session_uses_dispatch(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        with_session_models(oc, {sid: None})  # model-less session
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "dm2", "conversation_id": "conv_dm2",
+                             "session_mode": "current", "folder": "proj",
+                             "dispatch": self.DISPATCH, "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        self.assertEqual(env["session_id"], sid)
+        self.assertEqual(len(oc.sessions), 1)  # no fresh session needed
+        self.assertEqual(oc.admit_kwargs[-1]["model"], self.REQUESTED)
+
+    def test_dispatch_model_mismatched_session_rotates_fresh(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        other = {"providerID": "opencode", "modelID": "other-free"}
+        with_session_models(oc, {sid: other})
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "dm3", "conversation_id": "conv_dm3",
+                             "session_mode": "current", "folder": "proj",
+                             "dispatch": self.DISPATCH, "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        fresh = env["session_id"]
+        self.assertNotEqual(fresh, sid)
+        self.assertEqual(len(oc.sessions), 2)
+        self.assertEqual(d.oc.admits[0][0], fresh)
+        self.assertEqual(oc.admit_kwargs[0]["model"], self.REQUESTED)
+        self.assertEqual(env["conversation_id"], "conv_dm3")
+        self.assertEqual(env["author_id"], "local:opencode:conv_dm3")
+        self.assertEqual(d.conversations.get("conv_dm3")["session_id"], fresh)
+        # old pinned session was never touched
+        self.assertEqual(oc.sessions[sid]["msgs"], [])
+        # later reuse of the same conversation routes to the fresh session
+        env2 = d.process_one({"job_id": "dm3b", "conversation_id": "conv_dm3",
+                              "session_mode": "reuse", "folder": "proj",
+                              "timeout_s": 5})
+        self.assertEqual(env2["status"], "done")
+        self.assertEqual(env2["session_id"], fresh)
+        self.assertEqual(env2["author_id"], "local:opencode:conv_dm3")
+
+    def test_dispatch_model_region_blocked_session_rotates_fresh(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        blocked = {"providerID": "opencode", "modelID": "muse-ember-1.1-free"}
+        with_session_models(oc, {sid: blocked})
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        env = d.process_one({"job_id": "dm4", "conversation_id": "conv_dm4",
+                             "session_mode": "current", "folder": "proj",
+                             "dispatch": self.DISPATCH, "timeout_s": 5})
+        self.assertEqual(env["status"], "done")
+        self.assertNotEqual(env["session_id"], sid)
+        self.assertEqual(oc.admit_kwargs[0]["model"], self.REQUESTED)
+        self.assertEqual(d.conversations.get("conv_dm4")["session_id"], env["session_id"])
+
+    def test_malformed_dispatch_model_ignored_keeps_session(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        blocked = {"providerID": "opencode", "modelID": "muse-ember-1.1-free"}
+        with_session_models(oc, {sid: blocked})
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        for bad in ("not-a-provider-model", "opencode/", "/deepseek", "  /  "):
+            oc.admits.clear(); oc.admit_kwargs.clear()
+            env = d.process_one({"job_id": "dm5", "conversation_id": "conv_dm5",
+                                 "session_mode": "current", "folder": "proj",
+                                 "dispatch": {"model": bad}, "timeout_s": 5})
+            self.assertEqual(env["status"], "done")
+            self.assertEqual(env["session_id"], sid)
+            self.assertEqual(oc.admits[0][0], sid)
+            self.assertNotIn("model", oc.admit_kwargs[0])
+        self.assertEqual(len(oc.sessions), 1)
+
+    def test_no_dispatch_model_keeps_existing_session(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        blocked = {"providerID": "opencode", "modelID": "muse-ember-1.1-free"}
+        with_session_models(oc, {sid: blocked})
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        for job in ({"job_id": "dm6", "conversation_id": "conv_dm6",
+                     "session_mode": "current", "folder": "proj", "timeout_s": 5},
+                    {"job_id": "dm6b", "conversation_id": "conv_dm6",
+                     "session_mode": "current", "folder": "proj", "timeout_s": 5,
+                     "dispatch": {}}):
+            oc.admits.clear(); oc.admit_kwargs.clear()
+            env = d.process_one(job)
+            self.assertEqual(env["status"], "done")
+            self.assertEqual(env["session_id"], sid)
+            self.assertEqual(oc.admits[0][0], sid)
+            self.assertNotIn("model", oc.admit_kwargs[0])
+        self.assertEqual(len(oc.sessions), 1)
 
 
 if __name__ == "__main__":
