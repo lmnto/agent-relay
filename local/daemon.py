@@ -302,11 +302,17 @@ class RelayClient:
     def heartbeat(self, payload=None):
         return self._call("POST", "/relay/daemon/heartbeat", payload or {})
 
+    def claim_next_info(self, wait_secs=25):
+        """Claim and keep the relay's reason (empty / heartbeat_stale)."""
+        return self._call("POST", "/relay/daemon/claim",
+                          {"wait_seconds": wait_secs}, timeout=wait_secs + 10) or {}
+
     def claim_next(self, wait_secs=25):
         """Long poll that IS the claim (lease starts server-side)."""
-        d = self._call("POST", "/relay/daemon/claim",
-                       {"wait_seconds": wait_secs}, timeout=wait_secs + 10)
-        return d.get("job")
+        return self.claim_next_info(wait_secs).get("job")
+
+    def get_job(self, job_id):
+        return self._call("GET", f"/relay/jobs/{job_id}")
 
     # heartbeat doubles as lease extension (protocol); kept name for callers
     def lease_heartbeat(self, payload=None):
@@ -684,6 +690,8 @@ class Daemon:
 
         envelope = self.wait_for_result(job, sid, admission_id, admitted_after_ms,
                                         conversation_id=cid)
+        if envelope.get("status") == "cancelled":
+            return envelope  # relay already cancelled it; never post a result
         # Secret scan before emit: redact any secret-shaped span in final_text.
         if envelope.get("final_text"):
             cleaned, kinds = secs.redact(envelope["final_text"])
@@ -874,9 +882,11 @@ class Daemon:
         settle = float(self.cfg.get("result_settle_seconds", 2))
         poll = float(self.cfg.get("result_poll_seconds", 2))
         inference_window = float(self.cfg.get("result_inference_seconds", 20))
+        state_poll = float(self.cfg.get("job_state_poll_seconds", 30))
         started = time.time()
         deadline = started + timeout
         last_lease_hb = time.time()
+        last_state_check = 0.0
         stable_key = None
         stable_since = time.time()
         while time.time() < deadline:
@@ -886,6 +896,30 @@ class Daemon:
                 except Exception:
                     pass
                 last_lease_hb = time.time()
+
+            # Stop waiting on a job an owner cancelled/expired server-side.
+            # Previously the daemon waited the full 900s timeout while
+            # heartbeating a cancelled job fresh, so claims looked stuck.
+            if time.time() - last_state_check >= state_poll:
+                last_state_check = time.time()
+                get_job = getattr(self.relay, "get_job", None)
+                if get_job is not None:
+                    try:
+                        current = get_job(job["job_id"]) or {}
+                    except Exception:
+                        current = {}
+                    if current.get("state") in ("cancelled", "dead"):
+                        state = current.get("state")
+                        return {"job_id": job["job_id"], "admission_id": admission_id,
+                                "conversation_id": conversation_id or job.get("conversation_id"),
+                                "session_id": sid, "folder": job.get("folder", "."),
+                                "author_id": self.result_author_id(
+                                    conversation_id or job.get("conversation_id")),
+                                "status": "cancelled", "final_text": "",
+                                "files_changed": [], "tests_run": [], "artifact_links": [],
+                                "exact_error": f"job {state} while waiting for result: "
+                                               f"{current.get('exact_error') or state}",
+                                "next_step": None}
 
             # Phase A primary path: agent-authored output event for this job.
             explicit = self.explicit_result(job["job_id"])
@@ -951,23 +985,49 @@ class Daemon:
         done = 0
         releases = {}  # job_id -> consecutive release count this run
         last_hb = 0.0
+        claim_wait = int(self.cfg.get("claim_wait_seconds", 25))
+        idle = float(self.cfg.get("claim_idle_seconds", 1.0))
+        error_backoff = float(self.cfg.get("claim_error_backoff_seconds", 5.0))
         while max_jobs is None or done < max_jobs:
-            # Adaptive heartbeat: claim long-poll already spaces iterations
-            # ~25s idle; skip a redundant heartbeat if one is <20s old.
+            # Claim long-poll already spaces iterations when the relay holds
+            # the request; skip a redundant heartbeat if one is <20s old.
             if time.time() - last_hb >= 20:
                 try:
                     self.relay.heartbeat(self.heartbeat_payload())
                 except Exception:
                     pass
                 last_hb = time.time()
+            started_claim = time.time()
             try:
-                job = self.relay.claim_next(25)
+                info_fn = getattr(self.relay, "claim_next_info", None)
+                if info_fn is not None:
+                    info = info_fn(claim_wait) or {}
+                    job = info.get("job")
+                    reason = info.get("reason")
+                else:
+                    job = self.relay.claim_next(claim_wait)
+                    reason = None
             except Exception:
                 # Transient network failure (reset/timeout): a dropped long
                 # poll must not kill the daemon. Wait briefly and retry.
-                time.sleep(5)
+                time.sleep(error_backoff)
+                continue
+            if reason == "heartbeat_stale":
+                # Relay aged our heartbeat out (long job / relay restart):
+                # refresh immediately instead of spinning empty claims.
+                try:
+                    self.relay.heartbeat(self.heartbeat_payload())
+                except Exception:
+                    pass
+                last_hb = time.time()
+                time.sleep(min(idle, 1.0))
                 continue
             if not job:
+                # Worker clamps claim wait to ~1s. If a relay answers empty
+                # immediately, pace the loop so it cannot burn daily quota.
+                elapsed = time.time() - started_claim
+                if elapsed < idle:
+                    time.sleep(idle - elapsed)
                 continue
             result = self.process_one(job)
             done += 1

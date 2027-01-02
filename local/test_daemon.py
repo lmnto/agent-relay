@@ -590,5 +590,64 @@ class DispatchModelRouteTests(unittest.TestCase):
         self.assertEqual(len(oc.sessions), 1)
 
 
+class ClaimLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.tmp, "proj"))
+
+    def test_cancelled_job_stops_wait_without_posting_result(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        oc.list_messages = lambda s: []
+        oc.session_active = lambda: {}
+        oc.session_info = lambda s: {"time": {"idle": 500}}
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.cfg["job_state_poll_seconds"] = 0.0
+        d.cfg["result_poll_seconds"] = 0.01
+        d.relay.get_job = lambda jid: {"state": "cancelled",
+                                       "exact_error": "owner cancelled"}
+        env = d.process_one({"job_id": "cx1", "conversation_id": "conv_cx",
+                             "session_mode": "current", "folder": "proj",
+                             "timeout_s": 60})
+        self.assertEqual(env["status"], "cancelled")
+        self.assertIn("owner cancelled", env["exact_error"])
+        self.assertNotIn("result", [c[0] for c in d.relay.calls])
+
+    def test_run_heartbeats_immediately_on_stale_claim_reason(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        seq = iter([
+            {"job": None, "reason": "heartbeat_stale"},
+            {"job": {"job_id": "stale1", "conversation_id": "conv_st",
+                     "session_mode": "current", "folder": "proj", "timeout_s": 5},
+             "reason": None},
+        ])
+        d.relay.claim_next_info = lambda w=25: next(seq)
+        with unittest.mock.patch("daemon.time.sleep", lambda *a: None):
+            done = d.run(max_jobs=1)
+        self.assertEqual(done, 1)
+        self.assertGreaterEqual(len([c for c in d.relay.calls if c[0] == "heartbeat"]), 3)
+
+    def test_empty_claim_paces_instead_of_hot_loop(self):
+        oc = FakeOpenCode()
+        sid = oc.create_session("general", self.tmp)
+        d = make_daemon(self.tmp, oc=oc, current=sid)
+        d.cfg["claim_idle_seconds"] = 1.0
+        seq = iter([
+            {"job": None, "reason": "empty"},
+            {"job": None, "reason": "empty"},
+            {"job": {"job_id": "pace1", "conversation_id": "conv_pc",
+                     "session_mode": "current", "folder": "proj", "timeout_s": 5},
+             "reason": None},
+        ])
+        d.relay.claim_next_info = lambda w=25: next(seq)
+        sleeps = []
+        with unittest.mock.patch("daemon.time.sleep", lambda s: sleeps.append(s)):
+            done = d.run(max_jobs=1)
+        self.assertEqual(done, 1)
+        self.assertGreaterEqual(len([x for x in sleeps if x > 0.5]), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
