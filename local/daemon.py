@@ -208,7 +208,7 @@ class OpenCodeClient:
     def __init__(self, exe=None):
         self.exe = exe or resolve_opencode_exe()
 
-    def _api(self, method, path, payload=None):
+    def _api(self, method, path, payload=None, timeout=30):
         argv = [self.exe, "api", method, path]
         if payload is not None:
             argv += ["--data", json.dumps(payload)]
@@ -216,10 +216,14 @@ class OpenCodeClient:
         # child (the cmd.exe npm shim for opencode) makes Windows Terminal pop
         # a blank window each poll.
         kwargs = {"capture_output": True, "text": True,
-                  "encoding": "utf-8", "errors": "replace"}
+                  "encoding": "utf-8", "errors": "replace", "timeout": timeout}
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        r = subprocess.run(argv, **kwargs)
+        try:
+            r = subprocess.run(argv, **kwargs)
+        except subprocess.TimeoutExpired:
+            raise JobError(f"opencode api {method} {path} timed out after {timeout}s "
+                           f"exe={self.exe}")
         if r.returncode != 0 or not (r.stdout or "").strip():
             # An empty stdout with exit 0 is what the logon scheduled task got
             # from the npm .cmd shim; name the exe and the streams so the
@@ -978,6 +982,13 @@ class Daemon:
                 "next_step": "Man To to inspect session / run report_result.py"}
 
     def run(self, max_jobs=None):
+        # Register freshness before orphan recovery: resume_orphans calls the
+        # OpenCode CLI (bounded now) and the relay rejects claims with
+        # heartbeat_stale if the first heartbeat waits behind it.
+        try:
+            self.relay.heartbeat(self.heartbeat_payload())
+        except Exception:
+            pass
         try:
             self.resume_orphans()
         except Exception:
