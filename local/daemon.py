@@ -162,6 +162,26 @@ def resolve_opencode_exe():
     return "opencode"
 
 
+def dispatch_spec(job):
+    """model/agent kwargs for admission, from the job's persisted dispatch block.
+
+    dispatch.model is "providerID/modelID" (e.g. opencode/deepseek-v4.1-flash-free);
+    dispatch.agent is a bare OpenCode agent name. Anything malformed is ignored
+    rather than failing the job — the session default then applies.
+    """
+    d = job.get("dispatch") or {}
+    out = {}
+    model = str(d.get("model") or "")
+    if "/" in model:
+        provider, model_id = model.split("/", 1)
+        if provider.strip() and model_id.strip():
+            out["model"] = {"providerID": provider.strip(), "modelID": model_id.strip()}
+    agent = str(d.get("agent") or "").strip()
+    if agent and len(agent) <= 64:
+        out["agent"] = agent
+    return out
+
+
 # ---------------------------------------------------------------- OpenCode
 class OpenCodeClient:
     """Thin subprocess wrapper over `opencode api` (argv list = safe quoting)."""
@@ -195,11 +215,18 @@ class OpenCodeClient:
         return self._api("post", "/api/session",
                          {"title": title, "location": {"directory": folder_abs}})["id"]
 
-    def admit_synthetic(self, session_id, text, admission_id):
-        return self._api("post", f"/api/session/{session_id}/synthetic", {
-            "id": admission_id, "text": text, "delivery": "queue", "resume": True,
-            "metadata": {"source": "agent-relay", "admission_id": admission_id},
-        })
+    def admit_synthetic(self, session_id, text, admission_id, model=None, agent=None):
+        """Queue a synthetic prompt. `model`/`agent` come from the job's
+        dispatch block (PR 27) so a job never depends on whatever model the
+        session was last touched with — verified: POST /api/session/{id}/synthetic
+        with {"model": {"providerID", "modelID"}} runs the turn on that model."""
+        body = {"id": admission_id, "text": text, "delivery": "queue", "resume": True,
+                "metadata": {"source": "agent-relay", "admission_id": admission_id}}
+        if model:
+            body["model"] = model
+        if agent:
+            body["agent"] = agent
+        return self._api("post", f"/api/session/{session_id}/synthetic", body)
 
     def list_messages(self, session_id):
         return self._api("get", f"/api/session/{session_id}/message") or []
@@ -572,7 +599,7 @@ class Daemon:
             pass
         admitted_after_ms = 0
         try:
-            admitted = self.oc.admit_synthetic(sid, instruction, admission_id)
+            admitted = self.oc.admit_synthetic(sid, instruction, admission_id, **dispatch_spec(job))
             admitted_after_ms = int(((admitted or {}).get("time") or {}).get("created", 0))
         except Exception as e:
             self.relay.release(job_id, e)
