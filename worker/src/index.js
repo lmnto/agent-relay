@@ -82,6 +82,15 @@ export class RelayMailbox {
       if (path === "/local/bus" || path === "/trigger/bus") {
         return Response.redirect("http://127.0.0.1:47115/", 302);
       }
+      if (path === "/local/busd" || path === "/trigger/busd") {
+        return Response.redirect("http://127.0.0.1:47114/", 302);
+      }
+      if (path === "/local/opencode" || path === "/trigger/opencode") {
+        return Response.redirect("http://127.0.0.1:49374/", 302);
+      }
+      if (path === "/local/broker" || path === "/trigger/broker") {
+        return Response.redirect("http://127.0.0.1:47122/", 302);
+      }
 
       let body = {};
       if (request.method === "POST") {
@@ -113,11 +122,14 @@ export class RelayMailbox {
       } else if (path === "/relay/admin/pair-hash" && request.method === "POST") {
         adminOnly();
         out = box.pairHash(body.agent_id || "local:opencode:general",
-                           body.token_hash, body.machine);
+                           body.token_hash, body.machine, body.role || "coder");
       } else if (path === "/relay/admin/import" && request.method === "POST") {
         adminOnly(); out = box.importState(body);
       } else if (path === "/relay/jobs" && request.method === "POST") {
-        adminOnly(); out = box.createJob(body, "muse:cloud"); status = 201;
+        const author = isAdmin ? "muse:cloud" : daemonAgent();
+        if (box.daemonRole(author) !== "orchestrator")
+          throw new RelayError(403, "orchestrator role required to create jobs");
+        out = box.createJob(body, author); status = 201;
       } else if (path === "/relay/daemon/heartbeat") {
         out = box.heartbeat(daemonAgent(), body);
       } else if (path === "/relay/daemon/claim") {
@@ -138,23 +150,28 @@ export class RelayMailbox {
       } else if (path === "/relay/events" && request.method === "POST") {
         out = box.createEvent(isAdmin ? "muse:cloud" : daemonAgent(), body); status = 201;
       } else if (path === "/relay/events") {
-        if (!isAdmin) daemonAgent();
+        const viewer = isAdmin ? null : daemonAgent();
         out = box.listEvents({ since: num(q.since ?? q.since_seq, 0), limit: num(q.limit, 100),
-          project_id: q.project_id, conversation_id: q.conversation_id, kind: q.kind });
+          project_id: q.project_id, conversation_id: q.conversation_id, kind: q.kind }, viewer);
       } else if (path === "/relay/jobs") {
-        if (!isAdmin) daemonAgent();
+        const viewer = isAdmin ? null : daemonAgent();
         out = box.listJobs({ limit: num(q.limit, 50), project_id: q.project_id,
-          conversation_id: q.conversation_id, state: q.state || q.status, parent_job_id: q.parent_job_id });
-      } else if (path === "/relay/projects") { if (!isAdmin) daemonAgent(); out = box.listProjects(); }
-      else if (path === "/relay/identities") { if (!isAdmin) daemonAgent(); out = box.listIdentities(); }
-      else if (path === "/relay/status") { if (!isAdmin) daemonAgent(); out = box.status(); }
+          conversation_id: q.conversation_id, state: q.state || q.status, parent_job_id: q.parent_job_id }, viewer);
+      } else if (path === "/relay/projects") { out = box.listProjects(isAdmin ? null : daemonAgent()); }
+      else if (path === "/relay/identities") { out = box.listIdentities(isAdmin ? null : daemonAgent()); }
+      else if (path === "/relay/status") { out = box.status(isAdmin ? null : daemonAgent()); }
       else if (jobMatch && !jobMatch[2] && request.method === "GET") {
-        if (!isAdmin) daemonAgent(); out = box.getJob(decodeURIComponent(jobMatch[1]));
+        out = box.getJob(decodeURIComponent(jobMatch[1]), isAdmin ? null : daemonAgent());
       } else if (jobMatch && jobMatch[2]) {
         const jobId = decodeURIComponent(jobMatch[1]), action = jobMatch[2];
         if (action === "approve") { adminOnly(); out = box.approve(jobId); }
         else if (action === "cancel") { adminOnly(); out = box.cancel(jobId, body.reason); }
-        else if (action === "assign") { adminOnly(); out = box.assign(jobId, body.assignee_id); }
+        else if (action === "assign") {
+          const author = isAdmin ? "muse:cloud" : daemonAgent();
+          if (box.daemonRole(author) !== "orchestrator")
+            throw new RelayError(403, "orchestrator role required to assign jobs");
+          out = box.assign(jobId, body.assignee_id, author);
+        }
         else if (action === "bid") { out = box.createEvent(isAdmin ? "muse:cloud" : daemonAgent(),
           { kind: "bid", job_id: jobId, body: body.body, author_id: body.author_id }); status = 201; }
         else if (action === "admitted") out = box.admitted(daemonAgent(), jobId, body.admission_id);
