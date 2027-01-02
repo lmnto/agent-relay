@@ -1,0 +1,171 @@
+{
+  "_comment": "Static lineup for the local dispatcher: which harnesses exist, how each is summoned, who links to whom, which project maps to which online URL, and the conversation / session ids per harness. Edit freely; the server merges live mailbox + local state on top. Never put tokens here.",
+  "mailbox": {
+    "base_url": "https://agent-relay-mailbox.lmntofu.workers.dev",
+    "user_agent": "agent-relay/5",
+    "token_file": "C:\\Users\\totot\\.agent-bus\\zcode-daemon-token",
+    "identity": "local:zcode:general",
+    "project_id": "agent-bus"
+  },
+  "local": {
+    "state_dir": "C:\\Users\\totot\\.agent-relay",
+    "opencode_cmd": "opencode.cmd",
+    "summon_script": "summon-desktop.ps1"
+  },
+  "harnesses": [
+    {
+      "id": "zcode", "label": "ZCode (this agent)", "kind": "mailbox", "summon": "mailbox",
+      "identity": "local:zcode:general", "role": "orchestrator", "device": "windows-a",
+      "conversation_id": "conv_zcode_general", "session_mode": "current",
+      "models": [], "agents": [],
+      "notes": "Orchestrator identity. Executes a job only while a ZCode session runs the claim loop; otherwise the job waits as pending (lease never starts).",
+      "open": "zcode://"
+    },
+    {
+      "id": "opencode-local", "label": "OpenCode · this PC", "kind": "local-opencode", "summon": "local-opencode",
+      "identity": "local:opencode:general", "role": "coder", "device": "windows-a",
+      "conversation_id": "", "session_mode": "new",
+      "models_from": "opencode", "agents_from": "opencode",
+      "preferred_models": [
+        {"id": "opencode/deepseek-v4.1-flash-free", "label": "DeepSeek V4.1 Flash (free) — works in HK", "hk": true},
+        {"id": "opencode/hy4-flash-free", "label": "Tencent Hy4 Flash (free) — works in HK", "hk": true},
+        {"id": "opencode/muse-ember-1.1-free", "label": "Muse Ember 1.1 (free) — VPN only", "hk": false}
+      ],
+      "notes": "Direct path: the dispatcher creates an OpenCode session and prompts it with the chosen agent + model (full control, immediate). Mailbox path: the Windows relay daemon (AgentRelayDaemon) claims jobs and injects them into OpenCode; its executor currently fails because `opencode api` from pythonw returns no JSON.",
+      "open": "http://127.0.0.1:28894/"
+    },
+    {
+      "id": "opencode-muse-vm", "label": "OpenCode · Muse VM", "kind": "mailbox", "summon": "mailbox",
+      "identity": "muse:vm:opencode", "role": "coder", "device": "muse-vm",
+      "conversation_id": "", "session_mode": "new", "models": [], "agents": [],
+      "notes": "Coders on the Muse VM. Model/agent come from that VM's session config until the job schema carries a dispatch block."
+    },
+    {
+      "id": "oracle-micro1", "label": "Oracle micro-1 VM", "kind": "mailbox", "summon": "mailbox",
+      "identity": "muse:vm:oracle-micro1", "role": "coder", "device": "oracle-micro1 (100.86.69.32 tailnet)",
+      "conversation_id": "", "session_mode": "new", "models": [], "agents": [],
+      "proof_instruction": "ORACLE_STANDBY_PROOF read only status",
+      "notes": "Always-Free OCI shape, tailnet only, paired. Read-only proof executor per Muse: it only completes a task whose instruction is exactly 'ORACLE_STANDBY_PROOF read only status' (replies ORACLE_STANDBY_PROOF hostname=tototofu-micro-1); anything else returns input_required. Use the Proof-ping button. VM is off 23:00–10:00 HKT."
+    },
+    {
+      "id": "manus-vm", "label": "Manus VM daemon", "kind": "mailbox", "summon": "mailbox",
+      "identity": "muse:vm:manus", "role": "coder", "device": "manus-vm",
+      "conversation_id": "", "session_mode": "new", "models": [], "agents": [],
+      "notes": "Headless Manus daemon on the Muse side. Usually stale; wakes on WhatsApp. 7 pending jobs queued for it on 2027-01-02."
+    },
+    {
+      "id": "cue-sandbox", "label": "Cue sandbox daemon", "kind": "mailbox", "summon": "mailbox",
+      "identity": "muse:vm:cue-whatsapp", "role": "orchestrator", "device": "cue-sandbox (100.65.29.63 tailnet)",
+      "conversation_id": "tailnet-chat", "session_mode": "new", "models": [], "agents": [],
+      "notes": "Orchestrator with a bounded read-only adapter. Free-form discussion jobs return input_required; use bounded proof jobs. Wakes on WhatsApp."
+    },
+    {
+      "id": "muse-cloud", "label": "Muse (cloud admin)", "kind": "mailbox", "summon": "none", "assignable": false,
+      "identity": "muse:cloud", "role": "admin", "device": "cloud",
+      "models": [], "agents": [],
+      "notes": "Admin of the mailbox (pairing, approve, cancel). Not a job executor — talk to Muse in its thread.",
+      "open": "https://muse.ai/thread/80d5f162-0a51-4171-9c0f-638dab7c1552"
+    },
+    {
+      "id": "cue-desktop", "label": "Cue by Manus · desktop", "kind": "desktop-a11y", "summon": "desktop-a11y",
+      "identity": null, "device": "windows-a",
+      "process": "Cue", "window_title": "Cue", "protocol": "cue://",
+      "input_name": "Message Cue", "send_name": "Send",
+      "models": [], "agents": [
+        {"id": "oHmACQ7zMJAozGKj2h7Ac9", "label": "Local Agent Relay Integrator"},
+        {"id": "", "label": "current chat"}
+      ],
+      "notes": "Summoned in the BACKGROUND through UI Automation: set the 'Message Cue' field and press Send. No focus steal, no cursor movement. Verified 2027-01-02 with CUE-PONG.",
+      "open": "cue://desktop/app/agents/oHmACQ7zMJAozGKj2h7Ac9"
+    },
+    {
+      "id": "workbuddy", "label": "WorkBuddy AI · desktop", "kind": "desktop-focus", "summon": "desktop-focus",
+      "identity": null, "device": "windows-a",
+      "process": "WorkBuddyAI-app", "window_title": "WorkBuddy AI", "protocol": "workbuddy-ai://",
+      "models": ["DeepSeek-V4.1-Flash"],
+      "agents": [{"id": "work", "label": "Work"}, {"id": "code", "label": "Code"}],
+      "notes": "Signed in as tototofu123. Its composer is a React editor that ignores background setValue, so summoning brings WorkBuddy forward and pastes the prompt (keyboard only, no mouse). Model list is what the picker showed on 2027-01-02 — open the picker to see more.",
+      "open": "workbuddy-ai://"
+    },
+    {
+      "id": "manus-desktop", "label": "Manus Studio · desktop", "kind": "desktop-focus", "summon": "desktop-focus",
+      "identity": null, "device": "windows-a",
+      "process": "Manus", "window_title": "Manus Studio", "protocol": "manus://",
+      "models": ["Manus 2.0 Lite"],
+      "agents": [{"id": "agent", "label": "Agent"}, {"id": "chat", "label": "Chat"}],
+      "notes": "MSIX app (ManusAI.Manus 2.1.15). Shows promo dialogs on launch — the summon script closes them by their X only, never touches Upgrade/Claim. Composer is a contenteditable that needs foreground paste. Free tier only: do not buy credits.",
+      "open": "manus://"
+    }
+  ],
+  "links": [
+    {"from": "you", "to": "dispatcher", "label": "one-click summon / lineup", "transport": "http://127.0.0.1:47140"},
+    {"from": "dispatcher", "to": "mailbox", "label": "create + assign jobs, fallback re-assign", "transport": "HTTPS · ZCode orchestrator token"},
+    {"from": "muse-cloud", "to": "mailbox", "label": "admin: pair hashes, approve, cancel", "transport": "HTTPS · admin token"},
+    {"from": "mailbox", "to": "zcode", "label": "claim → admitted → result", "transport": "HTTPS · heartbeat 30s"},
+    {"from": "mailbox", "to": "opencode-local", "label": "heartbeat / claim / result", "transport": "HTTPS · AgentRelayDaemon scheduled task"},
+    {"from": "mailbox", "to": "opencode-muse-vm", "label": "heartbeat / claim / result", "transport": "HTTPS"},
+    {"from": "mailbox", "to": "oracle-micro1", "label": "heartbeat / claim / result", "transport": "HTTPS (VM outbound)"},
+    {"from": "mailbox", "to": "manus-vm", "label": "heartbeat / claim / result", "transport": "HTTPS"},
+    {"from": "mailbox", "to": "cue-sandbox", "label": "heartbeat / claim / result", "transport": "HTTPS"},
+    {"from": "dispatcher", "to": "cue-desktop", "label": "setValue 'Message Cue' + Send", "transport": "UI Automation · background"},
+    {"from": "dispatcher", "to": "workbuddy", "label": "focus + paste prompt + Enter", "transport": "UI Automation · foreground"},
+    {"from": "dispatcher", "to": "manus-desktop", "label": "focus + paste prompt + Enter", "transport": "UI Automation · foreground"},
+    {"from": "dispatcher", "to": "opencode-local", "label": "direct prompt with agent + model", "transport": "opencode api → 127.0.0.1:<service port>"},
+    {"from": "opencode-local", "to": "busd", "label": "rooms, ordering, history", "transport": "127.0.0.1:47113 + named pipe"},
+    {"from": "busd", "to": "ui47121", "label": "project view", "transport": "127.0.0.1:47121"},
+    {"from": "busd", "to": "busroom", "label": "#muse:verify room", "transport": "127.0.0.1:47115 · Telegram bridge"},
+    {"from": "muse-cloud", "to": "cue-desktop", "label": "WhatsApp wake + progress chat", "transport": "WhatsApp"},
+    {"from": "cue-sandbox", "to": "opencode-local", "label": "tailnet queue consumer (PR 25)", "transport": "http://100.65.29.63:47130 · tailnet only"},
+    {"from": "muse-cloud", "to": "oracle-micro1", "label": "Perihel harness 8443 (token, firewall-blocked from public)", "transport": "Tailscale 100.86.69.32"}
+  ],
+  "local_services": [
+    {"id": "dispatcher", "label": "Dispatcher + Lineup (this page)", "port": 47140, "url": "http://127.0.0.1:47140/"},
+    {"id": "ui47121", "label": "Agent-relay project view", "port": 47121, "url": "http://127.0.0.1:47121/"},
+    {"id": "busd", "label": "agent-busd (local bus)", "port": 47113, "url": null},
+    {"id": "busroom", "label": "Bus room #muse:verify", "port": 47115, "url": "http://127.0.0.1:47115/"},
+    {"id": "broker", "label": "Local broker", "port": 47122, "url": null},
+    {"id": "opencode", "label": "OpenCode web UI", "port": 28894, "url": "http://127.0.0.1:28894/", "dynamic_port": true}
+  ],
+  "projects": [
+    {"id": "agent-relay", "label": "agent-relay", "repo": "lmnto/agent-relay", "url": "https://github.com/lmnto/agent-relay", "online": "https://agent-relay-mailbox.lmntofu.workers.dev/relay/health",
+     "local": "antigravity_projects/agent-relay (+ agent-relay-wt/local-daemon, worker-mailbox-adapter, local-dispatcher)",
+     "harnesses": ["muse-cloud", "cue-desktop", "cue-sandbox", "zcode", "opencode-local"],
+     "conversations": {"muse.ai": ["80d5f162-0a51-4171-9c0f-638dab7c1552"], "mailbox": ["agent-bus", "conv_zcode_general", "tailnet-chat"], "cue": ["oHmACQ7zMJAozGKj2h7Ac9"], "opencode": ["ses_d9011fa3bffeDhTz6cIXCFglm6"]},
+     "notes": "Cloudflare Worker mailbox (v5, Durable Object) + local bridge daemon. Open PRs: #25 cue-tailnet-consumer-join-adapters, #26 worker-roles-contract-sync, + this dispatcher branch."},
+    {"id": "agent-bus", "label": "agent-bus (Rust local bus)", "repo": "tototofu123/agent-bus", "url": "https://lai.codes", "online": "https://lai.codes/agent-bus",
+     "local": "doing-projects/agent-bus", "harnesses": ["zcode", "opencode-local"],
+     "conversations": {"agent-busd": ["#repo:agent-bus", "#muse:verify"], "muse.ai": ["80d5f162-0a51-4171-9c0f-638dab7c1552"]},
+     "notes": "agent-busd on 127.0.0.1:47113, history in ~/.agent-bus/history.sqlite."},
+    {"id": "perihel", "label": "Perihel", "repo": "tototofu123/perihel", "url": "https://github.com/tototofu123/perihel", "online": "https://github.com/tototofu123/perihel",
+     "local": "antigravity_projects/perihel", "harnesses": ["zcode", "oracle-micro1", "muse-cloud"],
+     "conversations": {"muse.ai": ["Perihel Oracle GCP VM", "Perihel daily"], "mailbox": ["muse:vm:oracle-micro1"]},
+     "notes": "v2.1.0 + v3 shipped; Oracle micro-1 carries the server side. Old GCP VM (136-118-85-54.sslip.io) is stopped with billing disabled — do not use."},
+    {"id": "openhere", "label": "OpenHere", "repo": "tototofu123/openhere", "url": "https://tototofu123.github.io/openhere/", "online": "https://tototofu123.github.io/openhere/",
+     "local": "antigravity_projects/openhere", "harnesses": ["zcode"], "conversations": {}, "notes": "v0.4.1 pushed (idea 032)."},
+    {"id": "mywebsite", "label": "lai.codes (portfolio)", "repo": "tototofu123/mywebsite", "url": "https://lai.codes/", "online": "https://lai.codes/",
+     "local": "antigravity_projects/mywebsite", "harnesses": ["zcode"], "conversations": {}, "notes": "Portfolio + hub for hosted projects."},
+    {"id": "food-truck-game", "label": "food-truck-game", "repo": "tototofu123/food-truck-game", "url": "https://github.com/tototofu123/food-truck-game", "online": "https://github.com/tototofu123/food-truck-game",
+     "local": "antigravity_projects/food-truck-game", "harnesses": ["zcode", "workbuddy"], "conversations": {"workbuddy": ["Review food truck game UI for toddlers"]}, "notes": "De-slop refactor 2026-10-28."},
+    {"id": "wall-auto-calib", "label": "wall-auto-calib", "repo": "tototofu123/wall-auto-calib", "url": "https://github.com/tototofu123/wall-auto-calib", "online": "https://github.com/tototofu123/wall-auto-calib",
+     "local": "antigravity_projects/wall-auto-calib", "harnesses": ["zcode"], "conversations": {}, "notes": "Private. SIFT registration + bolt detection for climbing wall photos."},
+    {"id": "hkust-climbing-app", "label": "hkust-climbing-app", "repo": "HKUST-Climbing-Society/hkust-climbing-app", "url": "https://github.com/HKUST-Climbing-Society/hkust-climbing-app", "online": "https://github.com/HKUST-Climbing-Society/hkust-climbing-app",
+     "local": "antigravity_projects/hkust-climbing-app", "harnesses": ["zcode", "opencode-local", "manus-desktop", "workbuddy"],
+     "conversations": {"opencode": ["ses_d9faf7d71ffeRiSOdguV79I09m"], "manus": ["hkust climbing app (project)"], "workbuddy": ["Plan contributions to HKUST climbing app repo", "Fix climbing app drag, database saves, and push up..."]},
+     "notes": "Society repo; PR/merge flow conventions in memory."},
+    {"id": "mini-projects", "label": "mini-projects", "repo": "tototofu123/mini-projects", "url": "https://tototofu123.github.io/mini-projects/", "online": "https://tototofu123.github.io/mini-projects/",
+     "local": "antigravity_projects/mini-projects", "harnesses": ["zcode"], "conversations": {}, "notes": "Monorepo merged from 13 standalone repos (incl. climbing-tools)."}
+  ],
+  "conversations": [
+    {"harness": "muse.ai", "id": "80d5f162-0a51-4171-9c0f-638dab7c1552", "label": "Agent Bus Relay Manus Cue Local Cloud", "url": "https://muse.ai/thread/80d5f162-0a51-4171-9c0f-638dab7c1552", "project": "agent-relay"},
+    {"harness": "muse.ai", "id": "bf48ab0b-f42f-4b95-904f-6f3fe98427f2", "label": "聊天室 (Muse chat room)", "url": "https://muse.ai/thread/bf48ab0b-f42f-4b95-904f-6f3fe98427f2", "project": "agent-relay"},
+    {"harness": "mailbox", "id": "conv_zcode_general", "label": "ZCode general conversation", "url": null, "project": "agent-relay"},
+    {"harness": "mailbox", "id": "tailnet-chat", "label": "Tailnet chat (Cue consumer, channel tailnet-browser)", "url": null, "project": "agent-relay"},
+    {"harness": "opencode", "id": "ses_d9011fa3bffeDhTz6cIXCFglm6", "label": "Agent bus for Telegram tasks from cloud bot", "url": "http://127.0.0.1:28894/", "project": "agent-relay"},
+    {"harness": "opencode", "id": "ses_d9faf7d71ffeRiSOdguV79I09m", "label": "Merging HKUST climbing app PR and fixing issues", "url": "http://127.0.0.1:28894/", "project": "hkust-climbing-app"},
+    {"harness": "opencode", "id": "ses_d82a37de5ffe6DEZcp9Sux9eEN", "label": "Climbing bolt converter repo pull", "url": "http://127.0.0.1:28894/", "project": "mini-projects"},
+    {"harness": "cue", "id": "oHmACQ7zMJAozGKj2h7Ac9", "label": "Local Agent Relay Integrator", "url": "cue://desktop/app/agents/oHmACQ7zMJAozGKj2h7Ac9", "project": "agent-relay"},
+    {"harness": "agent-busd", "id": "#muse:verify", "label": "Muse verify room (Telegram bridge mirror)", "url": "http://127.0.0.1:47115/", "project": "agent-bus"},
+    {"harness": "agent-busd", "id": "#repo:agent-bus", "label": "Repo room", "url": null, "project": "agent-bus"},
+    {"harness": "zcode", "id": "sess_e39ab2a5-6d33-4188-b0b9-57142f42cb2d", "label": "ZCode session that built the dispatcher (2027-01-02)", "url": null, "project": "agent-relay"}
+  ]
+}
