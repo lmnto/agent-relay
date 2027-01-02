@@ -457,7 +457,7 @@ def summon_opencode(cfg, h, req, rec, store):
         sid = (s.get("data") or s).get("id") if isinstance(s, dict) else None
         if not sid:
             raise RuntimeError(f"no session id in {str(s)[:200]}")
-        body = {"text": req["prompt"], "id": f"zcode-dispatch-{rec['id']}"}
+        body = {"text": req["prompt"], "id": f"msg_zcode-dispatch-{rec['id']}"}  # id must start with msg_
         agent = req.get("agent")
         if agent and not agent.startswith("opencode/"):
             body["agent"] = agent
