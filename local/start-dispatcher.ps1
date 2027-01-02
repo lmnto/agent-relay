@@ -17,9 +17,9 @@ if (-not $listening) {
   $log = Join-Path $env:USERPROFILE ".agent-relay\dispatcher.log"
   New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
   if ($py -like '*pythonw*') {
-    Start-Process -FilePath $py -ArgumentList "dispatcher.py --port $Port" -WorkingDirectory $here -WindowStyle Hidden
+    Start-Process -FilePath $py -ArgumentList "local\dispatcher.py --port $Port" -WorkingDirectory $here -WindowStyle Hidden
   } else {
-    Start-Process -FilePath $py -ArgumentList "dispatcher.py --port $Port" -WorkingDirectory $here -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    Start-Process -FilePath $py -ArgumentList "local\dispatcher.py --port $Port" -WorkingDirectory $here -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err"
   }
   $deadline = (Get-Date).AddSeconds(15)
   while ((Get-Date) -lt $deadline -and -not (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 400 }
