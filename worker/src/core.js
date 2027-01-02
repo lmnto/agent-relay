@@ -187,6 +187,7 @@ export class Mailbox {
     scanSecrets(instruction, "instruction"); scanSecrets(spec.title ?? "", "title");
     if (spec.parent_job_id && !this.s.jobs[spec.parent_job_id]) err(400, "unknown parent_job_id");
     if (spec.assignee_id && !this.s.identities[spec.assignee_id]) err(400, "unknown assignee_id");
+    const dispatch = this.#validateDispatch(spec.dispatch);
     const jobId = spec.job_id ?? `job_${(++this.s.seq).toString(36)}_${this.now().toString(36)}`;
     if (this.s.jobs[jobId]) return this.s.jobs[jobId]; // idempotent create by client job_id
     const job = {
@@ -199,6 +200,7 @@ export class Mailbox {
       approval_required: !!spec.approval_required,
       approval_status: spec.approval_required ? "pending" : "not_required",
       assignee_id: spec.assignee_id ?? null, parent_job_id: spec.parent_job_id ?? null,
+      dispatch,
       limits: spec.limits ?? { correspondence_rounds: 8, tool_calls: 20, wall_clock_minutes: 15, lease_seconds: CAPS.leaseSeconds },
       origin: "muse", author_id: authorId, state: "pending", status: "pending",
       attempts: 0, max_attempts: spec.max_attempts ?? CAPS.maxAttempts,
@@ -209,6 +211,30 @@ export class Mailbox {
     };
     this.s.jobs[jobId] = job;
     return job;
+  }
+
+  #validateDispatch(dispatch) {
+    if (dispatch === undefined || dispatch === null) return null;
+    if (typeof dispatch !== "object" || Array.isArray(dispatch)) err(400, "dispatch must be an object");
+    const out = {};
+    for (const field of ["harness", "model", "agent"]) {
+      const value = dispatch[field];
+      if (value === undefined || value === null) { out[field] = null; continue; }
+      if (typeof value !== "string" || !value.trim() || value.length > 200) err(400, `dispatch.${field} must be a bounded string`);
+      scanSecrets(value, `dispatch.${field}`);
+      out[field] = value;
+    }
+    const chain = dispatch.fallback_chain ?? [];
+    if (!Array.isArray(chain) || chain.length > 10) err(400, "dispatch.fallback_chain must be an array of at most 10 assignee ids");
+    for (const assigneeId of chain) {
+      if (typeof assigneeId !== "string" || !this.s.identities[assigneeId]) err(400, "unknown dispatch.fallback_chain assignee_id");
+    }
+    out.fallback_chain = [...chain];
+    const timeout = dispatch.claim_timeout_seconds ?? null;
+    if (timeout !== null && (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600))
+      err(400, "dispatch.claim_timeout_seconds must be an integer from 1 to 3600");
+    out.claim_timeout_seconds = timeout;
+    return out;
   }
 
   sweep() {
@@ -303,7 +329,9 @@ export class Mailbox {
   cancel(jobId, reason = "cancelled") { const j = this.#job(jobId);
     if (!["done","dead"].includes(j.state)) { j.state = j.status = "cancelled"; j.exact_error = reason; } return { ok: true, state: j.state }; }
   assign(jobId, assigneeId, authorId = "muse:cloud") { const j = this.#job(jobId);
-    if (!this.s.identities[assigneeId]) err(400, "unknown assignee_id"); j.assignee_id = assigneeId;
+    if (!this.s.identities[assigneeId]) err(400, "unknown assignee_id");
+    if (j.state !== "pending" || j.claimed_by) err(409, "assign requires pending unclaimed job");
+    j.assignee_id = assigneeId;
     this.#event({ kind: "assignment", author_id: authorId, project_id: j.project_id, job_id: jobId, body: `assigned ${jobId} to ${assigneeId}`, mentions: [assigneeId] }, true);
     return { ok: true }; }
 

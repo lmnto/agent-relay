@@ -141,3 +141,22 @@ test("ping job type allowed for priority ping", () => {
   const b = box(); paired(b);
   assert.equal(b.createJob({ job_id: "p1", type: "ping", instruction: "ping", folder: "." }).type, "ping");
 });
+
+test("dispatch block persists, assign guard rejects claimed jobs", () => {
+  const b = box(); const a = paired(b);
+  const job = b.createJob({ job_id: "dispatch1", instruction: "x", folder: ".",
+    assignee_id: a,
+    dispatch: { harness: "opencode", model: "provider/model", agent: "build",
+      fallback_chain: ["muse:vm:opencode"], claim_timeout_seconds: 20 } });
+  assert.deepEqual(job.dispatch, { harness: "opencode", model: "provider/model", agent: "build",
+    fallback_chain: ["muse:vm:opencode"], claim_timeout_seconds: 20 });
+  assert.equal(b.assign("dispatch1", "muse:vm:opencode").ok, true);
+  assert.equal(b.getJob("dispatch1").assignee_id, "muse:vm:opencode");
+  b.assign("dispatch1", a);
+  assert.equal(b.claim(a).job.job_id, "dispatch1");
+  assert.throws(() => b.assign("dispatch1", "muse:vm:opencode"), /pending unclaimed/);
+  assert.throws(() => b.createJob({ instruction: "x", folder: ".",
+    dispatch: { fallback_chain: ["muse:vm:unknown"] } }), /fallback_chain/);
+  assert.throws(() => b.createJob({ instruction: "x", folder: ".",
+    dispatch: { claim_timeout_seconds: 0 } }), /claim_timeout_seconds/);
+});

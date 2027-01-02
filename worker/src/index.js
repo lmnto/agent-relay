@@ -91,6 +91,9 @@ export class RelayMailbox {
       if (path === "/local/broker" || path === "/trigger/broker") {
         return Response.redirect("http://127.0.0.1:47122/", 302);
       }
+      if (path === "/local/dispatcher" || path === "/trigger/dispatcher") {
+        return Response.redirect("http://127.0.0.1:47140/", 302);
+      }
 
       let body = {};
       if (request.method === "POST") {
