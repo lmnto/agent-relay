@@ -12,8 +12,11 @@ $python = Get-Command python.exe -ErrorAction SilentlyContinue
 if (-not $python) { throw "python.exe not found on PATH" }
 $pyExe = $python.Source
 # Prefer the real CPython exe over the WindowsApps shim when available.
+# pythonw.exe is the GUI-subsystem build: no console, so Task Scheduler never
+# pops a Windows Terminal window at logon.
+$candW = "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\pythonw.exe"
 $cand = "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\python.exe"
-if (Test-Path $cand) { $pyExe = $cand }
+if (Test-Path $candW) { $pyExe = $candW } elseif (Test-Path $cand) { $pyExe = $cand }
 
 $action = New-ScheduledTaskAction -Execute $pyExe `
   -Argument "local\daemon.py --config local\config.json" -WorkingDirectory $wt

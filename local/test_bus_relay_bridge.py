@@ -84,6 +84,24 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("hello project", text)
         self.assertEqual(b.state["relay_since"], 3)  # cursor advances past skips
 
+    def test_relay_cursor_does_not_advance_when_bus_forward_fails(self):
+        relay = FakeRelay([{"seq": 1, "author_id": "muse:cloud", "kind": "ping",
+                            "body": "retry me"}])
+        bus = FakeBus()
+        b = make_bridge(self.tmp, relay, bus)
+
+        def fail_send(*args):
+            raise RuntimeError("bus send failed")
+
+        b.bus_run = fail_send
+        with self.assertRaisesRegex(RuntimeError, "bus send failed"):
+            b.poll_relay_to_bus()
+        self.assertEqual(b.state["relay_since"], 0)
+
+        b.bus_run = bus
+        self.assertEqual(b.poll_relay_to_bus(), 1)
+        self.assertEqual(b.state["relay_since"], 1)
+
     def test_bus_to_relay_skips_own_agent_and_relay_prefix(self):
         hist = ("[20] human@telegram (chat): from the human\n"
                 "[21] relaybridge@bus (chat): [relay->bus] seq=1 author=muse:cloud\n"
@@ -93,7 +111,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(b.poll_bus_to_relay(), 1)
         method, path, body = relay.posts[0]
         self.assertEqual((method, path), ("POST", "/relay/events"))
-        self.assertEqual(body["kind"], "message")
+        self.assertEqual(body["kind"], "ping")
+        self.assertEqual(body["mentions"], ["muse:cloud"])
         self.assertIn("[bus->relay] room=#muse:verify seq=20 from=human@telegram", body["body"])
         self.assertIn("from the human", body["body"])
         self.assertEqual(b.state["bus_seq"], 22)

@@ -41,7 +41,8 @@ LOCAL_ROOT = r"C:\Users\totot\Documents\antigravity_projects"
 IDENTITY_KINDS = {"human", "human-device", "agent", "subagent", "conversation",
                   "web-agent", "machine-agent", "service"}
 TRUST_LEVELS = {"owner", "trusted-agent", "peer", "untrusted-output", "service"}
-PRESENCE_STATES = {"online", "busy", "idle", "offline"}
+PRESENCE_STATES = {"online", "busy", "idle", "offline", "disabled"}
+ACTIVE_PRESENCE_STATES = {"online", "busy", "idle"}
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,127}$")
 SEED_IDENTITIES = [
     {"agent_id": "human:manto", "display_name": "Man To", "kind": "human",
@@ -73,6 +74,22 @@ def iso(ts):
     if ts is None:
         return None
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def effective_presence(presence, heartbeat_at, current_time=None):
+    """Expose active states only while their heartbeat remains fresh."""
+    if presence == "disabled":
+        return "disabled"
+    if presence not in ACTIVE_PRESENCE_STATES or heartbeat_at is None:
+        return "offline"
+    try:
+        current = now() if current_time is None else float(current_time)
+        age = current - float(heartbeat_at)
+    except (TypeError, ValueError, OverflowError):
+        return "offline"
+    if not 0 <= age <= HEARTBEAT_FRESH_SECONDS:
+        return "offline"
+    return presence
 
 
 def sha(text):
@@ -182,6 +199,7 @@ class Relay:
                     capabilities_json TEXT NOT NULL DEFAULT '[]',
                     presence TEXT NOT NULL DEFAULT 'offline',
                     last_seen REAL,
+                    heartbeat_at REAL,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -191,23 +209,23 @@ class Relay:
             cols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
             if "author_id" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN author_id TEXT NOT NULL DEFAULT 'muse:cloud'")
+            identity_cols = {r["name"] for r in c.execute("PRAGMA table_info(identities)")}
+            if "heartbeat_at" not in identity_cols:
+                # Legacy last_seen values may have come from startup seeding, not a heartbeat.
+                c.execute("ALTER TABLE identities ADD COLUMN heartbeat_at REAL")
             t = now()
             for seed in SEED_IDENTITIES:
                 c.execute(
                     """INSERT OR IGNORE INTO identities
                        (agent_id, display_name, kind, symbol, avatar_seed, color,
                         parent_id, harness, device, trust, capabilities_json,
-                        presence, last_seen, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        presence, last_seen, heartbeat_at, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (seed["agent_id"], seed["display_name"], seed["kind"],
                      seed["symbol"], seed["avatar_seed"], seed["color"],
                      seed["parent_id"], seed["harness"], seed["device"],
                      seed["trust"], json.dumps(seed["capabilities"]),
-                     "online" if seed["agent_id"] == "vm:perihel" else "offline",
-                     t if seed["agent_id"] == "vm:perihel" else None, t, t))
-            c.execute(
-                """UPDATE identities SET presence='online', last_seen=?, updated_at=?
-                   WHERE agent_id='vm:perihel'""", (t, t))
+                     seed.get("presence", "offline"), None, None, t, t))
 
     # ---------- identities ----------
     def _row_to_identity(self, row):
@@ -215,7 +233,9 @@ class Relay:
         ident["capabilities"] = json.loads(ident.pop("capabilities_json") or "[]")
         ident["avatar"] = {"type": "initials", "seed": ident["avatar_seed"],
                            "color": ident["color"], "symbol": ident["symbol"]}
-        ident["last_seen"] = iso(ident["last_seen"])
+        heartbeat_at = ident.pop("heartbeat_at", None)
+        ident["presence"] = effective_presence(ident["presence"], heartbeat_at)
+        ident["last_seen"] = iso(heartbeat_at)
         ident.pop("created_at", None)
         ident.pop("updated_at", None)
         return ident
@@ -238,7 +258,7 @@ class Relay:
             raise ValueError(f"unknown author_id: {agent_id}")
         return ident
 
-    def upsert_identity(self, spec, conn=None):
+    def upsert_identity(self, spec, conn=None, heartbeat_at=None):
         agent_id = str(spec.get("agent_id") or "").strip()
         if not AGENT_ID_RE.fullmatch(agent_id):
             raise ValueError(f"invalid agent_id: {agent_id}")
@@ -257,12 +277,13 @@ class Relay:
         display = str(spec.get("display_name") or agent_id)[:80]
         symbol = str(spec.get("symbol") or display[:2].upper())[:4]
         t = now()
-        last_seen = spec.get("last_seen_epoch") or (t if presence != "offline" else None)
+        last_seen = (heartbeat_at if heartbeat_at is not None
+                     else spec.get("last_seen_epoch"))
         sql = """INSERT INTO identities
                  (agent_id, display_name, kind, symbol, avatar_seed, color,
                   parent_id, harness, device, trust, capabilities_json,
-                  presence, last_seen, created_at, updated_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                  presence, last_seen, heartbeat_at, created_at, updated_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(agent_id) DO UPDATE SET
                  display_name=excluded.display_name, kind=excluded.kind,
                  symbol=excluded.symbol, avatar_seed=excluded.avatar_seed,
@@ -272,12 +293,13 @@ class Relay:
                  capabilities_json=excluded.capabilities_json,
                  presence=excluded.presence,
                  last_seen=COALESCE(excluded.last_seen, identities.last_seen),
+                 heartbeat_at=COALESCE(excluded.heartbeat_at, identities.heartbeat_at),
                  updated_at=excluded.updated_at"""
         params = (agent_id, display, kind, symbol,
                   str(spec.get("avatar_seed") or agent_id),
                   str(spec.get("color") or "#64748b"),
                   spec.get("parent_id"), spec.get("harness"), spec.get("device"),
-                  trust, json.dumps(caps), presence, last_seen, t, t)
+                  trust, json.dumps(caps), presence, last_seen, heartbeat_at, t, t)
         if conn is not None:
             conn.execute(sql, params)
         else:
@@ -502,7 +524,7 @@ class Relay:
                     "device": spec.get("machine") or general.get("device"),
                     "trust": "trusted-agent",
                     "capabilities": general.get("capabilities", []),
-                    "presence": presence}, conn=c)
+                    "presence": presence}, conn=c, heartbeat_at=t)
                 upserted.append("local:opencode:general")
             except ValueError as e:
                 rejected.append(str(e))
@@ -522,7 +544,7 @@ class Relay:
                         "device": spec.get("machine"),
                         "trust": "trusted-agent",
                         "capabilities": ["code", "build", "test"],
-                        "presence": presence}, conn=c)
+                        "presence": presence}, conn=c, heartbeat_at=t)
                     upserted.append(aid)
                 except ValueError as e:
                     rejected.append(str(e))
@@ -536,7 +558,7 @@ class Relay:
                     spec_i = dict(ident)
                     if spec_i.get("trust") == "owner":
                         spec_i["trust"] = "trusted-agent"
-                    self.upsert_identity(spec_i, conn=c)
+                    self.upsert_identity(spec_i, conn=c, heartbeat_at=t)
                     upserted.append(aid)
                 except ValueError as e:
                     rejected.append(str(e))

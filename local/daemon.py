@@ -142,21 +142,52 @@ JOB_TYPES = {"task", "summarise_file", "code_change", "build_test",
 WRITE_TYPES = {"code_change", "build_test"}
 
 
+def resolve_opencode_exe():
+    """Prefer the real opencode.exe over the npm `opencode.cmd` shim.
+
+    The shim only resolves through PATH + PATHEXT of the launching process.
+    Under the logon scheduled task that call printed nothing and exited 0,
+    which surfaced as an opaque JSON decode error on every claimed job.
+    Order: PATH opencode.exe, the npm global install, PATH opencode, bare name.
+    """
+    candidates = [shutil.which("opencode.exe")]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(os.path.join(appdata, "npm", "node_modules",
+                                       "@opencode", "cli", "bin", "opencode.exe"))
+    candidates += [shutil.which("opencode")]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return "opencode"
+
+
 # ---------------------------------------------------------------- OpenCode
 class OpenCodeClient:
     """Thin subprocess wrapper over `opencode api` (argv list = safe quoting)."""
 
     def __init__(self, exe=None):
-        self.exe = exe or shutil.which("opencode.exe") or shutil.which("opencode") or "opencode"
+        self.exe = exe or resolve_opencode_exe()
 
     def _api(self, method, path, payload=None):
         argv = [self.exe, "api", method, path]
         if payload is not None:
             argv += ["--data", json.dumps(payload)]
-        r = subprocess.run(argv, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace")
-        if r.returncode != 0:
-            raise JobError(f"opencode api {method} {path} failed: {(r.stdout + r.stderr)[:400]}")
+        # pythonw.exe has no console. Without CREATE_NO_WINDOW every console
+        # child (the cmd.exe npm shim for opencode) makes Windows Terminal pop
+        # a blank window each poll.
+        kwargs = {"capture_output": True, "text": True,
+                  "encoding": "utf-8", "errors": "replace"}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        r = subprocess.run(argv, **kwargs)
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            # An empty stdout with exit 0 is what the logon scheduled task got
+            # from the npm .cmd shim; name the exe and the streams so the
+            # released job's exact_error says what actually happened.
+            raise JobError(f"opencode api {method} {path} failed: rc={r.returncode} "
+                           f"exe={self.exe} stdout={len(r.stdout or '')}B "
+                           f"stderr={(r.stderr or '')[-300:]!r}")
         return json.loads(r.stdout).get("data")
 
     def create_session(self, title, folder_abs):
@@ -195,7 +226,10 @@ class RelayClient:
     def _headers(self, extra=None):
         h = {"Authorization": f"Bearer {self.token}",
              "Content-Type": "application/json",
-             "Accept-Encoding": "gzip"}
+             "Accept-Encoding": "gzip",
+             # Cloudflare fronts the Worker mailbox and rejects urllib's
+             # default "Python-urllib/x.y" with 403 error 1010.
+             "User-Agent": "agent-relay/5"}
         if extra:
             h.update(extra)
         return h

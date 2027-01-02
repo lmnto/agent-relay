@@ -1,7 +1,32 @@
 import json, os, sys, tempfile, threading, unittest, urllib.request, urllib.error
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ui_server as ui
 from http.server import ThreadingHTTPServer
+
+
+class RelaySourceLabelTests(unittest.TestCase):
+    def test_collect_state_uses_version_neutral_relay_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"state_dir": os.path.join(tmp, "state")}
+
+            def relay_try(_cfg, path):
+                if path == "/relay/projects":
+                    return {"projects": [{"project_id": "agent-bus",
+                                          "title": "agent-bus",
+                                          "conversations": []}]}
+                if path.startswith("/relay/jobs"):
+                    return {"jobs": []}
+                return {}
+
+            with mock.patch.object(ui, "relay_try", side_effect=relay_try), \
+                 mock.patch.object(ui, "fetch_events_incremental", return_value=[]), \
+                 mock.patch.object(ui, "bus_history", return_value=[]):
+                source, projects, events = ui.collect_state(cfg)
+
+        self.assertEqual(source, "relay")
+        self.assertEqual(projects[0]["project_id"], "agent-bus")
+        self.assertEqual(events, [])
 
 
 def contrast(fg, bg):
@@ -57,7 +82,7 @@ class UiServerTests(unittest.TestCase):
     def test_state_fallback_shape(self):
         code, st = self.call("/api/state")
         self.assertEqual(code, 200)
-        self.assertIn(st["source"], ("local-fallback", "relay-v3"))
+        self.assertIn(st["source"], ("local-fallback", "relay"))
         self.assertTrue(st["projects"])
         self.assertTrue(any(i["agent_id"] == "human:manto" for i in st["identities"]))
 
@@ -118,6 +143,52 @@ class UiServerTests(unittest.TestCase):
         self.assertGreaterEqual(contrast("#1a1a1a", "#ffffff"), 4.5)
         self.assertGreaterEqual(contrast("#47514b", "#ffffff"), 4.5)
         self.assertGreaterEqual(contrast("#47514b", "#f7f6f1"), 4.5)
+
+    def test_bus_history_uses_sender_identity_and_extracts_ui_id(self):
+        wire = "[ui id=abcdef0123456789 conversation human:manto] hello"
+        proc = ui.subprocess.CompletedProcess(["bus", "history"], 0,
+            stdout=f"[7] chat human@telegram (#muse:verify): {wire}\n")
+        with mock.patch.object(ui.os.path, "exists", return_value=True), \
+             mock.patch.object(ui.subprocess, "run", return_value=proc) as run:
+            events = ui.bus_history(self.cfg)
+        self.assertEqual(events[0]["seq"], 7)
+        self.assertEqual(events[0]["message_id"], "abcdef0123456789")
+        self.assertEqual(events[0]["body"], "hello")
+        self.assertEqual(run.call_args.kwargs["env"]["AGENT_ID"], ui.BUS_AGENT_ID)
+
+    def test_bus_ping_requires_exact_history_confirmation(self):
+        wire = "[ui id=abcdef0123456789 conversation human:manto] harmless probe"
+        send = ui.subprocess.CompletedProcess(["bus", "send"], 0, stdout="")
+        seen = ui.subprocess.CompletedProcess(["bus", "history"], 0,
+            stdout=f"[8] chat human@telegram (#muse:verify): {wire}\n")
+        with mock.patch.object(ui.os.path, "exists", return_value=True), \
+             mock.patch.object(ui.subprocess, "run", side_effect=[send, seen]) as run:
+            self.assertTrue(type(self)._orig(self.cfg, wire))
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(all(c.kwargs["env"]["AGENT_ID"] == ui.BUS_AGENT_ID
+                            for c in run.call_args_list))
+
+    def test_bus_ping_does_not_claim_receipt_when_history_misses(self):
+        send = ui.subprocess.CompletedProcess(["bus", "send"], 0, stdout="")
+        history = ui.subprocess.CompletedProcess(["bus", "history"], 0, stdout="")
+        with mock.patch.object(ui.os.path, "exists", return_value=True), \
+             mock.patch.object(ui.subprocess, "run", side_effect=[send, history]):
+            self.assertFalse(type(self)._orig(self.cfg, "[ui id=abcdef0123456789] absent"))
+
+    def test_event_merge_dedupes_bridge_echo_and_keeps_local_status(self):
+        relay = [{"seq": 9, "author_id": "local:opencode:general", "kind": "message",
+                  "body": "[bus->relay] room=#muse:verify seq=7 from=human@telegram kind=chat\n"
+                          "[ui id=abcdef0123456789 conversation human:manto] hello"}]
+        mirrored_bus = {"seq": 7, "author_id": "human@telegram", "kind": "chat",
+                        "body": "[ui id=abcdef0123456789 conversation human:manto] hello",
+                        "message_id": "abcdef0123456789"}
+        local_echo = {"author_id": "human:manto", "body": "hello",
+                      "message_id": "abcdef0123456789",
+                      "delivery_status": "Local echo only; delivery unverified."}
+        merged = ui.merge_message_sources(relay, [mirrored_bus], [local_echo])
+        self.assertEqual(len(merged), 1)
+        self.assertIn("does not confirm Muse received", ui.PAGE)
+        self.assertIn("delivery_status", ui.PAGE)
 
 
 if __name__ == "__main__":

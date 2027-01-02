@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import gc
 import json
 import os
 import sys
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.request
 import urllib.error
 
@@ -29,6 +31,12 @@ class RelayTest(unittest.TestCase):
 
     def tearDown(self):
         self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.server = None
+        self.relay = None
+        self.thread = None
+        gc.collect()
         self.tmp.cleanup()
 
     def call(self, method, path, body=None, token=None):
@@ -182,9 +190,66 @@ class RelayTest(unittest.TestCase):
             self.assertIn(aid, ids)
         self.assertEqual(ids["human:manto"]["symbol"], "MT")
         self.assertEqual(ids["human:manto"]["trust"], "owner")
-        self.assertEqual(ids["vm:perihel"]["presence"], "online")
+        self.assertEqual(ids["vm:perihel"]["presence"], "offline")
+        self.assertIsNone(ids["vm:perihel"]["last_seen"])
         self.assertEqual(ids["muse:cloud"]["avatar"]["seed"], "muse:cloud")
         self.assertIn("relay", ids["vm:perihel"]["capabilities"])
+
+    def test_active_presence_without_heartbeat_is_offline(self):
+        epoch = 1_800_000_000.0
+        with mock.patch.object(relay_mod, "now", return_value=epoch):
+            self.relay.upsert_identity({
+                "agent_id": "local:presence:missing",
+                "display_name": "Missing heartbeat",
+                "presence": "online",
+            })
+            ident = self.relay.get_identity("local:presence:missing")
+        self.assertEqual(ident["presence"], "offline")
+        self.assertIsNone(ident["last_seen"])
+
+    def test_active_presence_requires_a_fresh_heartbeat(self):
+        epoch = 1_800_000_000.0
+        states = ("online", "busy", "idle")
+        with mock.patch.object(relay_mod, "now", return_value=epoch):
+            for state in states:
+                self.relay.upsert_identity({
+                    "agent_id": f"local:presence:{state}",
+                    "display_name": state,
+                    "presence": state,
+                }, heartbeat_at=epoch)
+
+        boundary_time = epoch + relay_mod.HEARTBEAT_FRESH_SECONDS
+        with mock.patch.object(relay_mod, "now", return_value=boundary_time):
+            at_boundary = {
+                ident["agent_id"]: ident["presence"]
+                for ident in self.relay.list_identities()
+            }
+        for state in states:
+            self.assertEqual(at_boundary[f"local:presence:{state}"], state)
+
+        stale_time = boundary_time + 0.001
+        with mock.patch.object(relay_mod, "now", return_value=stale_time):
+            after_boundary = {
+                ident["agent_id"]: ident["presence"]
+                for ident in self.relay.list_identities()
+            }
+        for state in states:
+            self.assertEqual(after_boundary[f"local:presence:{state}"], "offline")
+
+    def test_disabled_presence_survives_stale_heartbeat(self):
+        epoch = 1_800_000_000.0
+        with mock.patch.object(relay_mod, "now", return_value=epoch):
+            self.relay.upsert_identity({
+                "agent_id": "local:presence:disabled",
+                "display_name": "Disabled agent",
+                "presence": "busy",
+            }, heartbeat_at=epoch - relay_mod.HEARTBEAT_FRESH_SECONDS - 1)
+            self.relay.upsert_identity({
+                "agent_id": "local:presence:disabled",
+                "presence": "disabled",
+            })
+            ident = self.relay.get_identity("local:presence:disabled")
+        self.assertEqual(ident["presence"], "disabled")
 
     def test_heartbeat_upserts_local_identities_and_presence(self):
         code, _ = self.relay.make_pairing_code(30)

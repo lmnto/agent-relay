@@ -206,14 +206,19 @@ class Bridge:
             log("relay cursor too old (410): reset to 0 for resync")
             return 0
         for ev in evs:
-            self.state["relay_since"] = max(self.state["relay_since"], ev.get("seq", 0))
-            text = relay_event_to_bus_text(ev)
-            if text is None:
+            seq = int(ev.get("seq") or 0)
+            if seq <= self.state["relay_since"]:
                 continue
-            self.bus_run("send", "--room", self.room, "--kind", "chat", "--text", text[:4000])
-            sent += 1
-        if self.state["relay_since"] != before:
-            self.save()  # persist even when everything was skipped (loop guard)
+            text = relay_event_to_bus_text(ev)
+            if text is not None:
+                # Advance only after local bus receipt; on failure the next
+                # poll retries this exact relay event instead of skipping it.
+                self.bus_run("send", "--room", self.room, "--kind", "chat", "--text", text[:4000])
+                sent += 1
+            # Loop-guarded events are intentionally consumed; commit each
+            # cursor only after a successful forward or intentional skip.
+            self.state["relay_since"] = seq
+            self.save()
         return sent
 
     def _claims(self):
@@ -285,7 +290,9 @@ class Bridge:
         return sent
 
     def poll_bus_to_relay(self):
-        sent = self._poll_bus_room(self.room, "bus_seq", "message")
+        # The verification room is the conversational route to Muse, so use
+        # an addressed relay ping that can wake the remote identity.
+        sent = self._poll_bus_room(self.room, "bus_seq", "ping")
         sent += self._poll_bus_room(getattr(self, "project_room", PROJECT_ROOM),
                                       "bus_seq_project", "ping")
         return sent

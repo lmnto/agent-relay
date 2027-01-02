@@ -1,8 +1,8 @@
 {
-  "relay_base_url": "https://136-118-85-54.sslip.io",
+  "relay_base_url": "https://agent-relay-mailbox.lmntofu.workers.dev",
   "root": "C:\\Users\\totot\\Documents\\antigravity_projects",
   "state_dir": "C:\\Users\\totot\\.agent-relay",
-  "machine": "",
+  "machine": "windows-a",
   "pairing_code": "",
   "current_session_id": "",
   "current_folder_rel": ".",
